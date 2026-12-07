@@ -24,6 +24,10 @@ from enex2notion.utils_static import Rules
 logger = logging.getLogger(__name__)
 
 
+class _AttachmentPreparationError(RuntimeError):
+    """An attachment failed before the existing note could be changed."""
+
+
 def comparison_url(url):
     if not isinstance(url, str):
         return url
@@ -437,13 +441,17 @@ class Reimporter:
             position += count
         warnings = _process_image_blocks(blocks, self.wrapper, notebook_name="reimport", note_title=plan["note"].title)
         if warnings:
-            raise RuntimeError(f"Attachment upload failed for {plan['note'].title!r}; original note preserved: " + "; ".join(warnings))
+            raise _AttachmentPreparationError(
+                f"Attachment upload failed for {plan['note'].title!r}; original note preserved: " + "; ".join(warnings)
+            )
 
         def validate_files(items):
             for block in items:
                 if isinstance(block, NotionUploadableBlock) and not block.attrs.get("file_upload_id"):
                     filename = getattr(block.resource, "file_name", None) or "[unnamed]"
-                    raise RuntimeError(f"Attachment {filename!r} did not upload; original note preserved")
+                    raise _AttachmentPreparationError(
+                        f"Attachment {filename!r} did not upload; original note preserved"
+                    )
                 validate_files(block.children)
 
         validate_files(blocks)
@@ -588,9 +596,14 @@ def reimport_command(args):
             else:
                 plan = importer.plan(note, notebook_id, pages, schema)
             importer.display(note.title if note else "Unparseable note", plan)
-            totals[plan["action"]] += 1
             if plan["action"] == "replace" and not args.whatif:
-                importer.execute(plan)
+                try:
+                    importer.execute(plan)
+                except _AttachmentPreparationError as error:
+                    importer.output(f"FAILED: {note.title!r}: {error}")
+                    totals["failed"] += 1
+                    continue
+            totals[plan["action"]] += 1
     print(f"{'WHATIF' if args.whatif else 'REIMPORT'}: {visited} notes examined; "
           f"{totals['replace']} {'would replace' if args.whatif else 'replaced'}, "
-          f"{totals['unchanged']} unchanged, {totals['skip']} skipped")
+          f"{totals['unchanged']} unchanged, {totals['skip']} skipped, {totals['failed']} failed")
