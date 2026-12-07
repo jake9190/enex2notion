@@ -1052,6 +1052,45 @@ def test_explicit_notebook_id_remains_root_scoped(tmp_path, mocker, capsys, pare
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "error_type,continues",
+    [(AttachmentPreparationError, True), (RuntimeError, False)],
+)
+def test_reimport_command_continues_only_after_attachment_preparation_failure(
+    tmp_path, mocker, capsys, error_type, continues,
+):
+    args = parse_args([
+        "--token", "test-token", "--reimport", "--mode", "PAGE", "--notebook-id", "notebook",
+        "--root-page", "WORKSPACE", "--operations-dir", str(tmp_path), "notes.enex",
+    ])
+    first_note, next_note = make_note("First"), make_note("Next")
+    mocker.patch("enex2notion.cli_reimport.get_notion_wrapper")
+    importer = mocker.patch("enex2notion.cli_reimport.Reimporter").return_value
+    importer.remote.page.return_value = {
+        "id": "notebook", "object": "page", "parent": {"type": "workspace", "workspace": True},
+    }
+    importer.remote.notebook_pages.return_value = []
+    importer.plan.return_value = {"action": "replace"}
+    importer.execute.side_effect = [error_type("upload failed; original note preserved"), None]
+    mocker.patch(
+        "enex2notion.cli_reimport.parse_all_notes",
+        return_value=SimpleNamespace(results=[
+            SimpleNamespace(note=first_note, failed=False),
+            SimpleNamespace(note=next_note, failed=False),
+        ]),
+    )
+
+    if continues:
+        reimport_command(args)
+        assert importer.execute.call_count == 2
+        importer.output.assert_any_call("FAILED: First (upload failed; original note preserved)")
+        assert "1 replaced, 0 unchanged, 0 skipped, 1 failed" in capsys.readouterr().out
+    else:
+        with pytest.raises(RuntimeError, match="upload failed"):
+            reimport_command(args)
+        assert importer.execute.call_count == 1
+
+
 def attachment_note_and_snapshot(kind="pdf", mime="application/pdf", suffix="<div>Replacement</div>"):
     data = b"verified file bytes"
     digest = hashlib.md5(data).hexdigest()

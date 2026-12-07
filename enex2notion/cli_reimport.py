@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 class AttachmentPreparationError(RuntimeError):
-    """The note's replacement could not be prepared before changing the page."""
+    """An attachment failed before the existing note could be changed."""
 
 
 def comparison_url(url):
@@ -627,14 +627,14 @@ def reimport_command(args):
             else:
                 plan = importer.plan(note, notebook_id, pages, schema)
             importer.display(note.title if note else "Unparseable note", plan)
-            totals[plan["action"]] += 1
             if plan["action"] == "replace" and not args.whatif:
                 try:
                     importer.execute(plan)
                 except AttachmentPreparationError as error:
-                    totals["replace"] -= 1
                     totals["failed"] += 1
                     importer.output(f"FAILED: {note.title} ({error})")
+                    continue
+            totals[plan["action"]] += 1
     print(f"{'WHATIF' if args.whatif else 'REIMPORT'}: {visited} notes examined; "
           f"{totals['replace']} {'would replace' if args.whatif else 'replaced'}, "
           f"{totals['unchanged']} unchanged, {totals['skip']} skipped"
