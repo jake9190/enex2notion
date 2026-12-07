@@ -49,4 +49,4 @@ def create_source_bookmark(url: str) -> NotionBookmarkBlock | None:
     if not url.startswith(("http://", "https://")):
         return None
     
-    return NotionBookmarkBlock(link=url)
+    return NotionBookmarkBlock(url=url)

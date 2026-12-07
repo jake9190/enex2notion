@@ -172,11 +172,14 @@ class ImportState:
     def get(self, notebook_id, note):
         return self.records.get(source_key(notebook_id, note))
 
-    def record(self, notebook_id, note, snapshot):
-        self.records[source_key(notebook_id, note)] = {
+    def record(self, notebook_id, note, snapshot, failures=()):
+        record = {
             "page_id": snapshot["page"]["id"],
             "signature": edit_signature(snapshot),
             "last_edited_time": latest_edit(snapshot).isoformat(),
             "note_hash": note.note_hash,
         }
+        if failures:
+            record["failures"] = list(failures)
+        self.records[source_key(notebook_id, note)] = record
         write_json(self.path, self.records)

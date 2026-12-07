@@ -1,11 +1,17 @@
+import json
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
+from notion_client.errors import APIResponseError
 
 from enex2notion.enex_types import EvernoteNote
-from enex2notion.enex_uploader import _convert_note_blocks, _process_image_blocks, _upload_block_tree, _upload_note
+from enex2notion.enex_uploader import (
+    INVALID_IMAGE_URL_WARNING, _convert_note_blocks, _process_image_blocks, _upload_block_tree, _upload_note,
+)
 from enex2notion.note_parser.blocks import parse_note_blocks
+from enex2notion.notion_blocks.embeddable import NotionImageEmbedBlock
+from enex2notion.notion_blocks.minor import NotionBookmarkBlock
 from enex2notion.notion_blocks.text import NotionTextBlock, TextProp
 from enex2notion.notion_blocks.uploadable import NotionImageBlock
 
@@ -86,22 +92,21 @@ def test_upload_large_nested_list(parse_html):
     )
 
 
-def test_nested_upload_retry_does_not_duplicate_parent(parse_html, mocker):
-    sleep = mocker.patch("enex2notion.enex_uploader.time.sleep")
+def test_ambiguous_nested_append_is_not_replayed(parse_html):
     api_blocks = _convert_note_blocks(parse_note_blocks(parse_html(
         "<ul><li>parent<ol><li>child</li></ol></li></ul>"
     )))
     wrapper = Mock()
     wrapper.append_blocks.side_effect = [
-        [{"id": "parent"}], RuntimeError("503 unavailable"), [{"id": "child"}],
+        [{"id": "parent"}], APIResponseError("service_unavailable", 503, "Write state unknown", {}, ""),
     ]
 
-    _upload_block_tree(wrapper, "page", api_blocks)
+    with pytest.raises(RuntimeError, match="Write state unknown"):
+        _upload_block_tree(wrapper, "page", api_blocks)
 
     assert [call.kwargs["block_id"] for call in wrapper.append_blocks.call_args_list] == [
-        "page", "parent", "parent",
+        "page", "parent",
     ]
-    sleep.assert_called_once_with(0.5)
 
 
 def test_nested_upload_failure_marks_partial_import(parse_html):
@@ -121,6 +126,60 @@ def test_nested_upload_failure_marks_partial_import(parse_html):
     assert wrapper.append_blocks.call_count == 2
 
 
+def test_rejected_nested_images_mark_import_partial_and_keep_valid_content():
+    parent = NotionTextBlock(text_prop=TextProp("Parent"))
+    parent.children.extend(
+        NotionImageEmbedBlock(url=f"https://example.com/{name}.png")
+        for name in ("bad-one", "good", "bad-two")
+    )
+    parent.children.append(NotionTextBlock(text_prop=TextProp("After images")))
+    wrapper = Mock()
+    wrapper.create_page.return_value = {"id": "page"}
+    children_uploaded = []
+
+    def append(*, block_id, children):
+        rejected = [
+            block for block in children
+            if block["type"] == "image" and "/bad-" in block["image"]["external"]["url"]
+        ]
+        if rejected:
+            raise APIResponseError(
+                "validation_error", 400, "Content creation Failed. Fix the following:"
+                + "\nInvalid image url." * len(rejected), {}, "",
+            )
+        if block_id == "parent":
+            children_uploaded.extend(children)
+            return [{"id": f"child-{index}"} for index in range(len(children))]
+        return [{"id": "parent"}]
+
+    wrapper.append_blocks.side_effect = append
+    page_id, partial, errors, *_ = _upload_note(
+        wrapper, "root", _make_note(""), [parent], [], True, None, None, "notebook",
+    )
+
+    assert (page_id, partial, errors) == ("page", True, [INVALID_IMAGE_URL_WARNING] * 2)
+    assert [
+        block["image"]["external"]["url"] if block["type"] == "image"
+        else block["paragraph"]["rich_text"][0]["text"]["content"]
+        for block in children_uploaded
+    ] == [INVALID_IMAGE_URL_WARNING, "https://example.com/good.png", INVALID_IMAGE_URL_WARNING, "After images"]
+    assert wrapper.client.pages.update.call_args.kwargs["properties"]["Partial Import"] == {"checkbox": True}
+
+
+def test_mixed_validation_errors_still_stop_block_upload():
+    block = {"type": "image", "image": {"type": "external", "external": {"url": "https://example.com/bad.png"}}}
+    wrapper = Mock()
+    wrapper.append_blocks.side_effect = APIResponseError(
+        "validation_error", 400,
+        "Content creation Failed. Fix the following:\nInvalid image url.\nInvalid block color.", {}, "",
+    )
+    errors = []
+    with pytest.raises(APIResponseError, match="Invalid block color"):
+        _upload_block_tree(wrapper, "page", [block], errors=errors)
+    wrapper.append_blocks.assert_called_once()
+    assert errors == []
+
+
 def test_upload_table_keeps_inline_rows(parse_html):
     api_blocks = _convert_note_blocks(parse_note_blocks(parse_html(
         "<table><tr><td>cell</td></tr></table>"
@@ -134,6 +193,80 @@ def test_upload_table_keeps_inline_rows(parse_html):
     table = wrapper.append_blocks.call_args.kwargs["children"][0]["table"]
     assert table["children"][0]["type"] == "table_row"
     assert table["children"][0]["table_row"]["cells"][0][0]["text"]["content"] == "cell"
+
+
+def test_oversized_bookmark_and_inline_link_keep_text_and_record_failures():
+    url = "https://example.com/" + "a" * 2000
+    label = "x" * 2000
+    blocks = [
+        NotionBookmarkBlock(url=url),
+        NotionTextBlock(text_prop=TextProp(label, [[label, [["a", url]]]])),
+    ]
+    wrapper = Mock()
+    wrapper.create_page.return_value = {"id": "page"}
+    wrapper.append_blocks.side_effect = lambda *, block_id, children: [{"id": str(i)} for i in range(len(children))]
+
+    _, partial, failures, *_ = _upload_note(
+        wrapper, "root", _make_note(""), blocks, [], False, None, None, "notebook",
+    )
+
+    assert partial
+    assert [failure.split(":")[0] for failure in failures] == [
+        "Invalid bookmark URL", "Invalid URL marked with broken-link icon",
+    ]
+    _, bookmark, paragraph = wrapper.append_blocks.call_args.kwargs["children"]
+    assert url in "".join(item["text"]["content"] for item in bookmark["paragraph"]["rich_text"])
+    assert paragraph["paragraph"]["rich_text"][0]["text"] == {"content": label}
+
+
+def test_overlong_source_url_does_not_block_database_page_creation():
+    note = _make_note("")
+    note.url = "https://example.com/" + "x" * 2000
+    wrapper = Mock()
+    wrapper.create_page.return_value = {"id": "page"}
+    wrapper.append_blocks.side_effect = lambda *, block_id, children: [{"id": str(i)} for i in range(len(children))]
+
+    _, partial, failures, *_ = _upload_note(
+        wrapper, "root", note, [], [], True, None, None, "notebook",
+    )
+
+    assert partial
+    assert any("Invalid source URL" in failure for failure in failures)
+    properties = wrapper.create_page.call_args.kwargs["properties"]
+    assert "URL" not in properties
+    assert properties["Partial Import"] == {"checkbox": True}
+
+
+def test_append_batches_respect_utf8_size_and_anchor():
+    blocks = [
+        {"type": "paragraph", "paragraph": {"rich_text": [
+            {"type": "text", "text": {"content": "漢" * 2000}} for _ in range(45)
+        ]}} for _ in range(3)
+    ]
+    wrapper = Mock()
+    wrapper.append_blocks.side_effect = [[{"id": "first"}], [{"id": "second"}], [{"id": "third"}]]
+    _upload_block_tree(wrapper, "page", blocks, after="retained")
+    calls = wrapper.append_blocks.call_args_list
+    assert [call.kwargs["after"] for call in calls] == ["retained", "first", "second"]
+    for call in calls:
+        payload = {key: call.kwargs[key] for key in ("children", "after")}
+        assert len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 500_000
+
+
+def test_large_table_creates_first_row_inline_and_appends_remaining_rows(mocker):
+    mocker.patch("enex2notion.enex_uploader.MAX_APPEND_BYTES", 280)
+    rows = [
+        {"type": "table_row", "table_row": {"cells": [[{"type": "text", "text": {"content": str(i) * 42}}]]}}
+        for i in range(3)
+    ]
+    table = {"type": "table", "table": {"table_width": 1, "children": rows}}
+    wrapper = Mock()
+    wrapper.append_blocks.side_effect = [[{"id": "table"}], [{"id": "row-1"}, {"id": "row-2"}]]
+
+    assert _upload_block_tree(wrapper, "page", [table]) == [{"id": "table"}]
+    create, append = [call.kwargs for call in wrapper.append_blocks.call_args_list]
+    assert create["children"][0]["table"]["children"] == rows[:1]
+    assert append == {"block_id": "table", "children": rows[1:]}
 
 
 @pytest.mark.parametrize("block_type", [

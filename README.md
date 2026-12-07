@@ -268,9 +268,19 @@ imported title, Created, Updated, URL, Tags, and Partial Import fields are updat
 only when their values differ.
 
 Attachment preparation happens before page changes. If an attachment fails,
-re-import reports its filename and available rejection reason, preserves the
-original page, and stops without creating a recovery record or import baseline.
+re-import preserves the original page, records the filename and available rejection
+reason under `operations/reimport-failures/`, and continues to the next note.
+The affected note remains eligible for a later retry.
 Successfully uploaded but unattached files may still exist temporarily in Notion.
+If Notion rejects an image URL while creating blocks, import and re-import replace
+the rejected image with an inline warning and continue with the remaining content.
+Database notes with a Partial Import field are marked partial. The import baseline
+records the failures so the note can be retried with edit protection enabled.
+Re-import also records the failures in its completed recovery record.
+Malformed or overlong bookmark and inline URLs are recorded while their readable
+text is preserved. Append requests are split by block count and UTF-8 payload size,
+including table rows. Large tables are created with their first row and filled
+with subsequent requests.
 File sends use the content type returned by Notion when the upload is created,
 falling back to the ENEX type only when no type is returned. This handles files
 such as PNG attachments exported as `application/octet-stream` without changing
@@ -283,8 +293,8 @@ status and empty ID lists alone do not prove that no blocks were inserted.
 After successful preparation and before replacing content, the importer writes a JSON recovery record under
 `operations/reimport-backups/`, uploads new blocks, rechecks the original content,
 then archives only the replaced blocks. Retained block IDs are included in the
-record. Failed requests stop the run and leave an incomplete
-record that blocks automatic retries for that page. These records contain note
+record. Unresolved write errors stop the run and leave an incomplete record
+that blocks automatic retries for that page. These records contain note
 content and should be protected like the ENEX files. They are recovery records,
 not self-contained attachment backups; Notion-hosted file URLs may expire.
 

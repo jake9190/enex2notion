@@ -11,17 +11,25 @@ from uuid import uuid4
 
 from enex2notion.cli_notion import get_notion_wrapper
 from enex2notion.enex_parser import parse_all_notes
-from enex2notion.enex_uploader import _convert_note_blocks, _process_image_blocks, _upload_block_tree
+from enex2notion.enex_uploader import (
+    _collect_uploadable_blocks, _convert_note_blocks, _process_image_blocks, _upload_block_tree,
+)
 from enex2notion.import_state import (
     ImportRemote, ImportState, belongs_to, edit_signature, latest_edit, object_title, same_id, timestamp, write_json,
 )
 from enex2notion.note_parser.note import parse_note
 from enex2notion.notion_api_wrapper import note_to_database_properties
+from enex2notion.notion_block_converter import INVALID_SOURCE_URL_WARNING, MAX_NOTION_URL_LENGTH, is_link_warning
 from enex2notion.notion_blocks.uploadable import NotionUploadableBlock
+from enex2notion.parse_warnings import clear_warnings, get_warnings
 from enex2notion.reimport_attachments import FILE_TYPES, match_unchanged_blocks, walk_payload
 from enex2notion.utils_static import Rules
 
 logger = logging.getLogger(__name__)
+
+
+class AttachmentPreparationError(RuntimeError):
+    """The note's replacement could not be prepared before changing the page."""
 
 
 def comparison_url(url):
@@ -338,10 +346,18 @@ class Reimporter:
         blocks, errors = parse_note(note, self.rules)
         if errors or not blocks:
             return {"action": "skip", "reason": "ENEX conversion is empty or has errors: " + "; ".join(errors)}
+        clear_warnings()
         proposed = preview_blocks(blocks)
+        link_failures = list(dict.fromkeys(warning for warning in get_warnings() if is_link_warning(warning)))
+        clear_warnings()
         if not proposed:
             return {"action": "skip", "reason": "ENEX conversion produced no uploadable blocks"}
         properties = proposed_properties(note, schema)
+        if note.url and len(note.url) > MAX_NOTION_URL_LENGTH and "URL" in properties:
+            properties.pop("URL")
+            link_failures.append(INVALID_SOURCE_URL_WARNING)
+        if link_failures and "Partial Import" in properties:
+            properties["Partial Import"] = {"checkbox": True}
         original_payload = old_payload(snapshot["blocks"])
         retained = match_unchanged_blocks(
             snapshot["blocks"], original_payload, proposed, note.resources, canonical, self.attachment_digests,
@@ -367,11 +383,14 @@ class Reimporter:
             "id_editor_fallback": id_editor_fallback,
             "snapshot": snapshot, "blocks": blocks, "properties": property_changes,
             "retained": retained, "proposed": proposed,
+            "failures": link_failures,
             "before": before, "after": after, "note": note, "notebook_id": notebook_id,
         }
 
     def display(self, title, plan):
         self.output(f"{plan['action'].upper()}: {title}" + (f" ({plan['reason']})" if plan.get("reason") else ""))
+        for failure in plan.get("failures", []):
+            self.output(f"  {failure}")
         if plan.get("initial_window_fallback"):
             self.output(
                 f"  Allowed by initial-edit window: page and nested block edits are within "
@@ -422,7 +441,10 @@ class Reimporter:
         if edit_signature(self.remote.snapshot(page_id)) != edit_signature(snapshot):
             raise RuntimeError("Page changed after planning; no content replaced")
         journal_path = self.directory / "reimport-backups" / f"{page_id}-{uuid4().hex}.json"
-        journal = {"status": "prepared", "original": snapshot, "new_root_ids": [], "archived_ids": []}
+        failures = list(plan.get("failures", []))
+        journal = {
+            "status": "prepared", "original": snapshot, "new_root_ids": [], "archived_ids": [], "failures": failures,
+        }
         retained_ids = {block["id"] for block in plan["retained"].values()}
         journal["retained_ids"] = sorted(retained_ids)
         blocks = []
@@ -435,18 +457,29 @@ class Reimporter:
                 blocks.append(copy.deepcopy(source))
                 source_ranges.append(indices)
             position += count
-        warnings = _process_image_blocks(blocks, self.wrapper, notebook_name="reimport", note_title=plan["note"].title)
-        if warnings:
-            raise RuntimeError(f"Attachment upload failed for {plan['note'].title!r}; original note preserved: " + "; ".join(warnings))
-
-        def validate_files(items):
-            for block in items:
-                if isinstance(block, NotionUploadableBlock) and not block.attrs.get("file_upload_id"):
-                    filename = getattr(block.resource, "file_name", None) or "[unnamed]"
-                    raise RuntimeError(f"Attachment {filename!r} did not upload; original note preserved")
-                validate_files(block.children)
-
-        validate_files(blocks)
+        attachment_failures = _process_image_blocks(
+            blocks, self.wrapper, notebook_name="reimport", note_title=plan["note"].title,
+        )
+        if not attachment_failures:
+            uploadable_blocks = []
+            _collect_uploadable_blocks(blocks, uploadable_blocks)
+            attachment_failures = [
+                f"Attachment {getattr(block.resource, 'file_name', None) or '[unnamed]'!r} did not upload"
+                for block in uploadable_blocks if not block.attrs.get("file_upload_id")
+            ]
+        if attachment_failures:
+            failure_path = self.directory / "reimport-failures" / journal_path.name
+            write_json(failure_path, {
+                "status": "attachment_preparation_failed",
+                "notebook_id": plan["notebook_id"],
+                "page_id": page_id,
+                "note_title": plan["note"].title,
+                "failures": attachment_failures,
+            })
+            raise AttachmentPreparationError(
+                f"Attachment upload failed; original note preserved. See {failure_path}. "
+                + "; ".join(attachment_failures)
+            )
         additions = {}
         for source, indices in zip(blocks, source_ranges):
             converted = _convert_note_blocks([source])
@@ -465,7 +498,7 @@ class Reimporter:
                 nonlocal anchor
                 if pending:
                     uploaded = _upload_block_tree(
-                        self.wrapper, page_id, pending, uploaded_roots=new_roots, after=anchor,
+                        self.wrapper, page_id, pending, uploaded_roots=new_roots, after=anchor, errors=failures,
                     )
                     anchor = uploaded[-1]["id"]
                     pending.clear()
@@ -496,9 +529,15 @@ class Reimporter:
                 self.remote.archive(block["id"])
                 journal["archived_ids"].append(block["id"])
                 write_json(journal_path, journal)
-            if plan["properties"]:
-                self.remote.update_properties(page_id, plan["properties"])
-            self.state.record(plan["notebook_id"], plan["note"], self.remote.snapshot(page_id))
+            properties = dict(plan["properties"])
+            partial_import = snapshot["page"].get("properties", {}).get("Partial Import", {})
+            if failures and "checkbox" in partial_import:
+                properties.pop("Partial Import", None)
+                if partial_import["checkbox"] is not True:
+                    properties["Partial Import"] = {"checkbox": True}
+            if properties:
+                self.remote.update_properties(page_id, properties)
+            self.state.record(plan["notebook_id"], plan["note"], self.remote.snapshot(page_id), failures=failures)
             journal["status"] = "complete"
             write_json(journal_path, journal)
         except Exception as error:
@@ -590,7 +629,13 @@ def reimport_command(args):
             importer.display(note.title if note else "Unparseable note", plan)
             totals[plan["action"]] += 1
             if plan["action"] == "replace" and not args.whatif:
-                importer.execute(plan)
+                try:
+                    importer.execute(plan)
+                except AttachmentPreparationError as error:
+                    totals["replace"] -= 1
+                    totals["failed"] += 1
+                    importer.output(f"FAILED: {note.title} ({error})")
     print(f"{'WHATIF' if args.whatif else 'REIMPORT'}: {visited} notes examined; "
           f"{totals['replace']} {'would replace' if args.whatif else 'replaced'}, "
-          f"{totals['unchanged']} unchanged, {totals['skip']} skipped")
+          f"{totals['unchanged']} unchanged, {totals['skip']} skipped"
+          + (f", {totals['failed']} failed" if totals["failed"] else ""))

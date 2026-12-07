@@ -6,14 +6,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from notion_client.errors import APIResponseError
 
 from enex2notion.cli_args import parse_args
-from enex2notion.cli_reimport import Reimporter, canonical, preview_blocks, reimport_command, state_directory
+from enex2notion.cli_reimport import (
+    AttachmentPreparationError, Reimporter, canonical, preview_blocks, reimport_command, state_directory,
+)
 from enex2notion.cli_upload import EnexUploader
 from enex2notion.enex_types import EvernoteNote
 from enex2notion.enex_types import EvernoteResource
-from enex2notion.enex_uploader import _collect_uploadable_blocks
+from enex2notion.enex_uploader import INVALID_IMAGE_URL_WARNING, _collect_uploadable_blocks
 from enex2notion.import_state import ImportRemote, edit_signature, latest_edit
+from enex2notion.notion_blocks.embeddable import NotionImageEmbedBlock
 from enex2notion.notion_blocks.text import NotionTextBlock, TextProp
 from enex2notion.notion_blocks.uploadable import NotionAudioBlock, NotionImageBlock, NotionVideoBlock
 from enex2notion.utils_static import Rules
@@ -405,6 +409,56 @@ def test_upload_failure_leaves_original_blocks_and_no_baseline(importer, mocker,
     assert "unresolved recovery" in make_plan(importer)["reason"]
 
 
+def test_invalid_image_url_completes_reimport_with_recorded_failure(importer, mocker, tmp_path):
+    original = make_snapshot()
+    original["page"]["properties"]["Partial Import"] = {"type": "checkbox", "checkbox": False}
+    schema = {"title": {"type": "title"}, "Partial Import": {"type": "checkbox"}}
+    importer.remote.snapshot.return_value = original
+    mocker.patch("enex2notion.cli_reimport.parse_note", return_value=([
+        NotionTextBlock(text_prop=TextProp("Original")),
+        NotionImageEmbedBlock(url="https://example.com/bad.png"),
+        NotionTextBlock(text_prop=TextProp("After images")),
+    ], []))
+    note = make_note()
+    plan = importer.plan(note, "notebook", [original["page"]], schema)
+    assert list(plan["retained"]) == [0]
+    staged = copy.deepcopy(original)
+    importer.remote.snapshot.side_effect = [original, original, staged, staged]
+    anchors = []
+
+    def append(*, block_id, children, after):
+        assert block_id == "page"
+        if any(block["type"] == "image" for block in children):
+            raise APIResponseError("validation_error", 400, "Invalid image url.", {}, "")
+        anchors.append(after)
+        added = [
+            {**block, "id": f"new-{len(staged['blocks']) + index}",
+             "last_edited_time": original["page"]["last_edited_time"]}
+            for index, block in enumerate(children)
+        ]
+        staged["blocks"].extend(added)
+        return added
+
+    importer.wrapper.append_blocks.side_effect = append
+    importer.execute(plan)
+
+    assert anchors == ["old", "new-1"]
+    assert [block["paragraph"]["rich_text"][0]["text"]["content"] for block in staged["blocks"]] == [
+        "Original", INVALID_IMAGE_URL_WARNING, "After images",
+    ]
+    importer.remote.update_properties.assert_called_once_with("page", {"Partial Import": {"checkbox": True}})
+    importer.remote.archive.assert_not_called()
+    assert importer.state.get("notebook", note)["failures"] == [INVALID_IMAGE_URL_WARNING]
+    journal = json.loads(next((tmp_path / "reimport-backups").glob("*.json")).read_text())
+    assert journal["status"] == "complete"
+    assert journal["failures"] == [INVALID_IMAGE_URL_WARNING]
+    assert journal["new_root_ids"] == ["new-1", "new-2"]
+    importer.remote.snapshot.side_effect = None
+    importer.remote.snapshot.return_value = staged
+    importer.args.skip_changed_since_import = True
+    assert importer.plan(note, "notebook", [staged["page"]], schema)["action"] == "replace"
+
+
 def test_edit_between_plan_and_update_prevents_writes(importer, tmp_path):
     plan = make_plan(importer)
     importer.remote.snapshot.return_value = make_snapshot(edited="2026-09-02T00:00:00Z")
@@ -466,6 +520,23 @@ def test_database_properties_leave_custom_fields_alone(importer):
     assert set(plan["properties"]) == {"Name"}
 
 
+def test_reimport_records_overlong_links_with_readable_text(importer, mocker):
+    url = "https://example.com/" + "x" * 2000
+    note = make_note(content=f'<div><a href="{url}">Readable label</a></div>')
+    plan = make_plan(importer, note)
+    assert plan["action"] == "replace"
+    assert len(plan["failures"]) == 1
+    configure_success(importer, mocker)
+
+    importer.execute(plan)
+
+    block = importer.wrapper.append_blocks.call_args.kwargs["children"][0]
+    text = block["paragraph"]["rich_text"][0]["text"]
+    assert text["content"].endswith("Readable label")
+    assert "link" not in text
+    assert importer.state.get("notebook", note)["failures"] == plan["failures"]
+
+
 def test_command_whatif_limit_is_global_and_read_only(tmp_path, mocker, capsys):
     args = parse_args([
         "--token", "test-token", "--reimport", "--whatif", "1", "--mode", "PAGE",
@@ -494,6 +565,37 @@ def test_command_whatif_limit_is_global_and_read_only(tmp_path, mocker, capsys):
     assert not (tmp_path / "not-created").exists()
 
 
+def test_reimport_continues_after_attachment_preparation_failure(tmp_path, mocker, capsys):
+    args = parse_args([
+        "--token", "test-token", "--reimport", "--mode", "PAGE",
+        "--operations-dir", str(tmp_path), "notes.enex",
+    ])
+    mocker.patch("enex2notion.cli_reimport.get_notion_wrapper")
+    remote = mocker.patch("enex2notion.cli_reimport.ImportRemote").return_value
+    remote.search.side_effect = [
+        [{"id": "root", "object": "page"}],
+        [{"id": "notebook", "object": "page", "parent": {"page_id": "root"}}],
+    ]
+    notes = [make_note(title="Attachment failed"), make_note(title="Next note")]
+    mocker.patch("enex2notion.cli_reimport.parse_all_notes", return_value=SimpleNamespace(
+        results=[SimpleNamespace(note=note, failed=False) for note in notes],
+    ))
+    mocker.patch.object(Reimporter, "plan", side_effect=[
+        {"action": "replace", "note": note} for note in notes
+    ])
+    mocker.patch.object(Reimporter, "display")
+    execute = mocker.patch.object(Reimporter, "execute", side_effect=[
+        AttachmentPreparationError("File content type rejected"), None,
+    ])
+
+    reimport_command(args)
+
+    assert [call.args[0]["note"] for call in execute.call_args_list] == notes
+    output = capsys.readouterr().out
+    assert "FAILED: Attachment failed (File content type rejected)" in output
+    assert "1 replaced, 0 unchanged, 0 skipped, 1 failed" in output
+
+
 @pytest.mark.parametrize("block_class", [NotionImageBlock, NotionAudioBlock, NotionVideoBlock])
 def test_attachment_preview_does_not_upload_or_mutate(block_class):
     resource = EvernoteResource(b"content", 7, "hash", "application/octet-stream", "attachment.bin")
@@ -506,7 +608,8 @@ def test_attachment_preview_does_not_upload_or_mutate(block_class):
     assert found == [block]
 
 
-def test_ordinary_successful_import_records_baseline(tmp_path, mocker):
+@pytest.mark.parametrize("errors", [[], [INVALID_IMAGE_URL_WARNING]])
+def test_successful_import_records_baseline(tmp_path, mocker, errors):
     wrapper = mocker.Mock()
     mocker.patch("enex2notion.cli_upload.ExceptionTracker")
     remote = mocker.patch("enex2notion.cli_upload.ImportRemote").return_value
@@ -514,9 +617,11 @@ def test_ordinary_successful_import_records_baseline(tmp_path, mocker):
     uploader = EnexUploader(wrapper, "root", "PAGE", None, Rules(False, False, False, None), working_dir=tmp_path)
     uploader.notebook_root = "notebook"
     mocker.patch.object(uploader, "_parse_note", return_value=([NotionTextBlock(text_prop=TextProp("text"))], []))
-    mocker.patch.object(uploader, "_upload_note", return_value=("page", False, [], [], {}))
+    mocker.patch.object(uploader, "_upload_note", return_value=("page", bool(errors), errors, [], {}))
     assert uploader._upload_single_note(make_note(), 1, 1, "notebook", None) == ("success", None)
-    assert uploader.import_state.get("notebook", make_note())["signature"] == edit_signature(make_snapshot())
+    record = uploader.import_state.get("notebook", make_note())
+    assert record["signature"] == edit_signature(make_snapshot())
+    assert record.get("failures", []) == errors
     assert (tmp_path / "import-state.json").exists()
 
 
@@ -1017,7 +1122,7 @@ def test_same_filename_does_not_prove_file_identity(importer, mocker, verified):
 
 
 @pytest.mark.parametrize("failure", ["rejected", "validation"])
-def test_attachment_preparation_failure_leaves_no_recovery_record(importer, mocker, tmp_path, failure):
+def test_attachment_preparation_failure_records_failure_without_blocking_retry(importer, mocker, tmp_path, failure):
     note, original, _ = attachment_note_and_snapshot("image", "image/png")
     importer.remote.snapshot.return_value = original
     mocker.patch("enex2notion.reimport_attachments.hosted_digest", return_value=None)
@@ -1027,7 +1132,7 @@ def test_attachment_preparation_failure_leaves_no_recovery_record(importer, mock
     else:
         mocker.patch("enex2notion.cli_reimport._process_image_blocks", return_value=[])
 
-    with pytest.raises(RuntimeError, match="original note preserved") as error:
+    with pytest.raises(AttachmentPreparationError, match="original note preserved") as error:
         importer.execute(plan)
 
     assert note.resources[0].file_name in str(error.value)
@@ -1036,7 +1141,11 @@ def test_attachment_preparation_failure_leaves_no_recovery_record(importer, mock
     importer.wrapper.append_blocks.assert_not_called()
     importer.remote.archive.assert_not_called()
     importer.remote.update_properties.assert_not_called()
-    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "reimport-backups").exists()
+    assert not (tmp_path / "import-state.json").exists()
+    record = json.loads(next((tmp_path / "reimport-failures").glob("*.json")).read_text(encoding="utf-8"))
+    assert record["status"] == "attachment_preparation_failed"
+    assert note.resources[0].file_name in record["failures"][0]
     assert make_plan(importer, note)["action"] == "replace"
 
 

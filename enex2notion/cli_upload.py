@@ -5,11 +5,12 @@ from pathlib import Path
 
 from enex2notion.enex_parser import parse_all_notes
 from enex2notion.enex_types import EvernoteNote
-from enex2notion.enex_uploader import upload_note
+from enex2notion.enex_uploader import INVALID_IMAGE_URL_WARNING, upload_note
 from enex2notion.enex_uploader_modes import get_notebook_database, get_notebook_page
 from enex2notion.exception_tracker import ExceptionTracker
 from enex2notion.import_state import ImportRemote, ImportState
 from enex2notion.note_parser.note import parse_note
+from enex2notion.notion_block_converter import is_link_warning
 from enex2notion.summary_report import NotebookStats
 from enex2notion.utils_exceptions import NoteUploadFailException
 from enex2notion.utils_static import Rules
@@ -398,10 +399,15 @@ class EnexUploader(object):
                             block_id=None  # No block-level link available for inline URLs
                         )
             
-            if self.import_state and not has_errors:
+            if self.import_state and (
+                not has_errors
+                or (updated_errors and all(
+                    error == INVALID_IMAGE_URL_WARNING or is_link_warning(error) for error in updated_errors
+                ))
+            ):
                 try:
                     snapshot = ImportRemote(self.wrapper).snapshot(page_id)
-                    self.import_state.record(self.notebook_root, note, snapshot)
+                    self.import_state.record(self.notebook_root, note, snapshot, failures=updated_errors)
                 except Exception as error:
                     logger.warning(f"Could not record import baseline for '{note.title}': {error}")
 

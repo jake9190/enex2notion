@@ -1,11 +1,22 @@
 """Convert internal block representations to official Notion API format."""
+import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
+from enex2notion.notion_blocks.text import NotionTextBlock, TextProp
 from enex2notion.parse_warnings import add_warning
 
 logger = logging.getLogger(__name__)
+MAX_NOTION_URL_LENGTH = 2000
+INVALID_SOURCE_URL_WARNING = "Invalid source URL: exceeds Notion's 2,000-character limit."
+
+
+def is_link_warning(message):
+    return message == INVALID_SOURCE_URL_WARNING or message.startswith((
+        "Invalid URL marked with broken-link icon:", "Invalid bookmark URL:",
+    ))
 
 
 def _is_valid_url(url: str) -> bool:
@@ -17,7 +28,7 @@ def _is_valid_url(url: str) -> bool:
     Returns:
         True if URL is valid, False otherwise
     """
-    if not url or not isinstance(url, str):
+    if not isinstance(url, str) or not url or len(url) > MAX_NOTION_URL_LENGTH:
         return False
     
     # Must start with http:// or https://
@@ -33,7 +44,7 @@ def _is_valid_url(url: str) -> bool:
         re.IGNORECASE
     )
     
-    return bool(url_pattern.match(url))
+    return bool(url_pattern.match(url)) and _is_notion_compatible_url(url)
 
 
 def _get_resource_filename(notion_block) -> str:
@@ -285,7 +296,7 @@ def _convert_divider(notion_block) -> dict[str, Any]:
     return {"type": "divider", "divider": {}}
 
 
-def _convert_bookmark(notion_block) -> dict[str, Any]:
+def _convert_bookmark(notion_block) -> dict[str, Any] | list[dict[str, Any]]:
     """Convert bookmark block."""
     url = notion_block.attrs.get("link", "").strip()
     
@@ -309,15 +320,9 @@ def _convert_bookmark(notion_block) -> dict[str, Any]:
     
     # Basic validation - check if URL has valid structure
     if not _is_valid_url(url):
-        logger.warning(f"Invalid bookmark URL: {url} - converting to paragraph")
+        logger.warning("Invalid bookmark URL: %.80s - converting to paragraph", url)
         add_warning(f"Invalid bookmark URL: {url[:80]}")
-        return {
-            "type": "paragraph",
-            "paragraph": {
-                "rich_text": [{"type": "text", "text": {"content": f"⚠️ [Invalid link: {url}]"}}],
-                "color": "default"
-            }
-        }
+        return _convert_text_block(NotionTextBlock(text_prop=TextProp(f"⚠️ [Invalid link: {url}]")))
     
     return {
         "type": "bookmark",
@@ -465,21 +470,17 @@ def _convert_text_prop_with_overflow(text_prop) -> tuple[list[dict[str, Any]], l
     if not rich_text_items:
         return [{"type": "text", "text": {"content": ""}}], []
     
-    # Notion API limit: max 100 rich_text items per block
-    if len(rich_text_items) > 100:
-        # Split into multiple blocks - this is normal API behavior, not an error
-        logger.debug(
-            f"Rich text array has {len(rich_text_items)} items, splitting into "
-            f"{(len(rich_text_items) + 99) // 100} continuation blocks. Content will be preserved."
-        )
-        main_text = rich_text_items[:100]
-        overflow_chunks = [
-            rich_text_items[i:i+100]
-            for i in range(100, len(rich_text_items), 100)
-        ]
-        return main_text, overflow_chunks
-    
-    return rich_text_items, []
+    chunks = [[]]
+    size = 0
+    for item in rich_text_items:
+        item_size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        # Leave room for the enclosing block and request metadata.
+        if len(chunks[-1]) == 100 or size + item_size > 490_000:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(item)
+        size += item_size
+    return chunks[0], chunks[1:]
 
 
 def _convert_text_prop(text_prop, max_items: int = 100) -> list[dict[str, Any]]:
@@ -577,7 +578,7 @@ def _create_rich_text_object(text: str, formatting: list) -> dict[str, Any]:
         if _is_notion_compatible_url(link_url):
             # Valid URL - add as clickable link
             logger.debug(f"Adding link to text: {link_url}")
-            rich_text_obj["text"]["link"] = {"url": link_url}
+            rich_text_obj["text"]["link"] = {"url": link_url.strip()}
         else:
             # Invalid URL for Notion - handle based on scheme
             if link_url.lower().startswith("evernote://"):
@@ -589,7 +590,8 @@ def _create_rich_text_object(text: str, formatting: list) -> dict[str, Any]:
             else:
                 # Other invalid URLs: Mark as broken link and add to warnings for tracking
                 # Add broken-link marker with error icon next to the link text
-                rich_text_obj["text"]["content"] = f"🔗❌ {text}"
+                if len(text) <= 1997:
+                    rich_text_obj["text"]["content"] = f"🔗❌ {text}"
                 # Add to warnings so it gets tracked in the database
                 logger.info(f"Invalid URL marked with broken-link icon: {link_url[:100]}")
                 add_warning(f"Invalid URL marked with broken-link icon: {link_url[:100]}")
@@ -615,7 +617,7 @@ def _is_notion_compatible_url(url: str) -> bool:
     
     url = url.strip()
     
-    if not url:
+    if not url or len(url) > MAX_NOTION_URL_LENGTH or any(char.isspace() for char in url):
         return False
     
     # Reject special/internal schemes that Notion's public API doesn't support
@@ -630,9 +632,14 @@ def _is_notion_compatible_url(url: str) -> bool:
     
     scheme = url.split(":", 1)[0].lower()
     remainder = url.split(":", 1)[1]
+    if scheme in {"http", "https", "ftp", "ftps"}:
+        try:
+            return bool(urlsplit(url).hostname)
+        except ValueError:
+            return False
     
     # Common valid schemes that Notion's public API supports
-    valid_schemes = {"http", "https", "ftp", "ftps", "mailto", "tel"}
+    valid_schemes = {"mailto", "tel"}
     
     if scheme in valid_schemes:
         # Basic check - should have something after the colon

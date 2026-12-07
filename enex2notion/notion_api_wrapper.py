@@ -91,7 +91,7 @@ class NotionAPIWrapper:
         self._max_wait_time = 1500  # 25 minutes in seconds
 
     def _retry_on_rate_limit(self, func, *args, **kwargs):
-        """Retry a function with exponential backoff ONLY on rate limit errors (429).
+        """Retry rate limit responses with exponential backoff.
         
         Honors the server's Retry-After header when present; otherwise uses progressive
         backoff of 1s, 2s, 4s, then 5min intervals. Gives up after 25 minutes total wait time.
@@ -119,12 +119,8 @@ class NotionAPIWrapper:
                     logger.info("✓ Retry successful after rate limit")
                 return result
             except APIResponseError as e:
-                error_msg = str(e).lower()
-                # ONLY retry on rate limit errors (429)
-                is_rate_limit = getattr(e, "status", None) == 429 or "rate limit" in error_msg or "429" in error_msg
-                
-                if not is_rate_limit:
-                    # Not a rate limit error - raise immediately for caller to handle
+                rate_limit_reason = (getattr(e, "additional_data", None) or {}).get("rate_limit_reason")
+                if e.status != 429 or rate_limit_reason == "public_api_request_blocked":
                     raise
                 
                 # Prefer the server's Retry-After value; otherwise use progressive backoff.

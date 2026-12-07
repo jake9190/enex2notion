@@ -1,12 +1,16 @@
+import json
 import logging
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 
+from notion_client.errors import APIResponseError
 from tqdm import tqdm
 
 from enex2notion.enex_types import EvernoteNote
 from enex2notion.image_handler import upload_image_to_notion
-from enex2notion.notion_block_converter import convert_block_to_api_format
+from enex2notion.notion_block_converter import (
+    INVALID_SOURCE_URL_WARNING, MAX_NOTION_URL_LENGTH, convert_block_to_api_format,
+)
 from enex2notion.notion_api_wrapper import note_to_database_properties
 from enex2notion.notion_blocks.uploadable import NotionUploadableBlock
 from enex2notion.parse_warnings import init_warnings, get_warnings, clear_warnings
@@ -16,6 +20,10 @@ from enex2notion.utils_exceptions import NoteUploadFailException
 logger = logging.getLogger(__name__)
 
 PROGRESS_BAR_WIDTH = 80
+MAX_APPEND_BYTES = 500_000
+MAX_APPEND_BLOCKS = 100
+MAX_APPEND_ELEMENTS = 1000
+INVALID_IMAGE_URL_WARNING = "Image omitted because Notion rejected its URL."
 
 
 def upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_database=False, database_schema=None, rejected_tracker=None, notebook_name="", unsupported_dir=None):
@@ -225,57 +233,105 @@ def _convert_note_blocks(note_blocks):
     return api_blocks
 
 
-def _append_block_batch(wrapper, block_id, batch, after=None):
-    for attempt in range(3):
-        try:
-            options = {"after": after} if after is not None else {}
-            return wrapper.append_blocks(block_id=block_id, children=batch, **options)
-        except Exception as batch_error:
-            error_msg = str(batch_error).lower()
-            is_transient = any(message in error_msg for message in [
-                "timeout", "connection", "rate limit", "429", "503", "502", "500"
-            ])
-            if not is_transient or attempt == 2:
-                raise
-            logger.warning(
-                f"Transient error uploading block batch (attempt {attempt + 1}/3): {batch_error}"
-            )
-            time.sleep((2 ** attempt) * 0.5)
+def _json_size(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def _upload_block_tree(wrapper, parent_id, api_blocks, uploaded_roots=None, after=None):
+def _upload_block_tree(wrapper, parent_id, api_blocks, uploaded_roots=None, after=None, errors=None):
     """Append each level separately; tables must retain their initial row payload."""
-    uploaded_blocks = []
-    for start_idx in range(0, len(api_blocks), 100):
-        batch = api_blocks[start_idx : start_idx + 100]
-        payload = []
-        children = []
-        for block in batch:
-            block_type = block["type"]
-            block_data = dict(block[block_type])
-            children.append(block_data.pop("children", []) if block_type != "table" else [])
-            payload.append({**block, block_type: block_data})
+    if errors is None:
+        errors = []
 
-        result = _append_block_batch(wrapper, parent_id, payload, after=after)
+    def append(payload, anchor):
+        options = {"after": anchor} if anchor is not None else {}
+        try:
+            result = wrapper.append_blocks(block_id=parent_id, children=payload, **options)
+        except APIResponseError as error:
+            lines = str(error).strip().lower().splitlines()
+            if lines and lines[0] == "content creation failed. fix the following:":
+                lines = lines[1:]
+            if (
+                error.status != 400
+                or not lines
+                or any(line.strip().rstrip(".") != "invalid image url" for line in lines)
+                or not any(block["type"] == "image" for block in payload)
+            ):
+                raise
+            # Notion reports the invalid URLs without identifying the affected blocks.
+            if len(payload) > 1:
+                midpoint = len(payload) // 2
+                first = append(payload[:midpoint], anchor)
+                next_anchor = first[-1]["id"] if anchor is not None else None
+                return first + append(payload[midpoint:], next_anchor)
+            errors.append(INVALID_IMAGE_URL_WARNING)
+            logger.warning("%s Parent block: %s", INVALID_IMAGE_URL_WARNING, parent_id)
+            result = wrapper.append_blocks(block_id=parent_id, children=[{
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"type": "text", "text": {"content": INVALID_IMAGE_URL_WARNING}}]},
+            }], **options)
         if uploaded_roots is not None:
             uploaded_roots.extend(result)
-        if len(result) != len(batch):
+        if len(result) != len(payload):
             raise RuntimeError(
-                f"Notion returned an unexpected number of uploaded blocks: expected {len(batch)}, "
-                f"received {len(result)} (parent={parent_id}, after={after}). "
+                f"Notion returned an unexpected number of uploaded blocks: expected {len(payload)}, "
+                f"received {len(result)} (parent={parent_id}, after={anchor}). "
                 "The request may have created blocks; inspect the page before retrying."
             )
+        return result
+
+    uploaded_blocks = []
+    envelope = {"children": []}
+    if after is not None:
+        envelope["after"] = max((after, "0" * 36), key=len)
+    overhead = _json_size(envelope)
+
+    def upload(payload, children, anchor):
+        result = append(payload, anchor)
         uploaded_blocks.extend(result)
-        if after is not None:
-            after = result[-1]["id"]
-        for source_block, uploaded_block, child_blocks in zip(batch, result, children):
+        for source_block, uploaded_block, child_blocks in zip(payload, result, children):
             if child_blocks:
                 try:
-                    _upload_block_tree(wrapper, uploaded_block["id"], child_blocks)
+                    _upload_block_tree(wrapper, uploaded_block["id"], child_blocks, errors=errors)
                 except Exception as error:
                     raise RuntimeError(
                         f"Cannot append children to {source_block['type']} block {uploaded_block['id']}: {error}"
                     ) from error
+        return result[-1]["id"] if anchor is not None else None
+
+    payload, children = [], []
+    size, elements = overhead, 0
+    for block in api_blocks:
+        kind = block["type"]
+        data = dict(block[kind])
+        child_blocks = data.pop("children", [])
+        item = {**block, kind: data}
+        item_elements = 1
+        if kind == "table":
+            data["children"] = child_blocks
+            child_blocks = []
+            item_elements += len(data["children"])
+            if item_elements > MAX_APPEND_ELEMENTS or _json_size(item) + overhead > MAX_APPEND_BYTES:
+                # Notion requires the first row inline when creating a table.
+                child_blocks = data["children"][1:]
+                data["children"] = data["children"][:1]
+                item_elements = 1 + len(data["children"])
+        item_size = _json_size(item)
+        if overhead + item_size > MAX_APPEND_BYTES:
+            raise RuntimeError(f"Single {kind} block exceeds Notion's append request size limit")
+        if payload and (
+            len(payload) == MAX_APPEND_BLOCKS
+            or size + item_size + 1 > MAX_APPEND_BYTES
+            or elements + item_elements > MAX_APPEND_ELEMENTS
+        ):
+            after = upload(payload, children, after)
+            payload, children = [], []
+            size, elements = overhead, 0
+        size += item_size + bool(payload)
+        elements += item_elements
+        payload.append(item)
+        children.append(child_blocks)
+    if payload:
+        upload(payload, children, after)
     return uploaded_blocks
 
 
@@ -303,6 +359,11 @@ def _upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_d
     logger.debug(f"  Database schema received: {database_schema}")
     logger.debug(f"  Errors: {len(errors)} errors" if errors else "  No errors")
     
+    property_note = note
+    if is_database and note.url and len(note.url) > MAX_NOTION_URL_LENGTH:
+        property_note = replace(note, url="")
+        errors = [*(errors or []), INVALID_SOURCE_URL_WARNING]
+
     # Determine if this is a partial import
     has_errors = bool(errors)
     
@@ -323,7 +384,7 @@ def _upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_d
 
     # Create page
     if is_database:
-        properties = note_to_database_properties(note, database_schema, partial_import=has_errors)
+        properties = note_to_database_properties(property_note, database_schema, partial_import=has_errors)
         logger.debug(f"  Generated properties: {properties}")
         new_page = wrapper.create_page(parent_id=root_id, title=note.title, properties=properties)
     else:
@@ -359,7 +420,7 @@ def _upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_d
         if is_database:
             logger.debug("  Updating page to mark as partial import")
             try:
-                properties = note_to_database_properties(note, database_schema, partial_import=True)
+                properties = note_to_database_properties(property_note, database_schema, partial_import=True)
                 wrapper.client.pages.update(page_id=page_id, properties=properties)
             except Exception as e:
                 logger.warning(f"Failed to update partial import flag: {e}")
@@ -385,32 +446,32 @@ def _upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_d
     )
 
     block_upload_error = None
+    block_warnings = []
     uploaded_blocks = []  # Store all uploaded block objects with IDs
     
     try:
         for start_idx in progress_iter:
             batch = api_blocks[start_idx : start_idx + 100]
-            uploaded_blocks.extend(_upload_block_tree(wrapper, page_id, batch))
+            uploaded_blocks.extend(_upload_block_tree(wrapper, page_id, batch, errors=block_warnings))
     except Exception as e:
         # Block upload failed - keep page as partial import
         block_upload_error = str(e)
         logger.warning(f"Block upload failed after retries: {block_upload_error}")
         
-        # Add error to list
-        errors = list(errors) if errors else []
-        errors.append(f"Failed to upload blocks: {block_upload_error}")
-        has_errors = True
-        
-        # Update page to mark as partial import
-        if is_database:
+        block_warnings.append(f"Failed to upload blocks: {block_upload_error}")
+
+    if block_warnings:
+        errors = list(errors or []) + block_warnings
+        if is_database and not has_errors:
             try:
-                properties = note_to_database_properties(note, database_schema, partial_import=True)
+                properties = note_to_database_properties(property_note, database_schema, partial_import=True)
                 wrapper.client.pages.update(page_id=page_id, properties=properties)
-                logger.debug("  Marked page as partial import due to block upload failure")
+                logger.debug("  Marked page as partial import due to block upload warnings")
             except Exception as update_err:
                 logger.warning(f"Failed to update partial import flag: {update_err}")
+        has_errors = True
 
-    if block_upload_error:
+    if block_warnings:
         logger.warning(f"Note '{note.title}' uploaded with errors (page created but some blocks failed)")
     else:
         logger.debug(f"Successfully uploaded note '{note.title}' with {len(api_blocks)} blocks")
