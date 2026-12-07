@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 from enex2notion.cli_args import parse_args
-from enex2notion.cli_upload import EnexUploader
+from enex2notion.cli_upload import DoneFile, EnexUploader
 from enex2notion.enex_types import EvernoteNote
 from enex2notion.utils_static import Rules
 
@@ -98,3 +98,15 @@ def test_matching_existing_signature_skips_upload(mocker, tmp_path):
     assert status == "skipped"
     assert "same title and ENEX updated date" in reason
     uploader._parse_note.assert_not_called()
+
+
+def test_done_file_can_record_data_source_for_legacy_database_mapping(tmp_path):
+    path = tmp_path / "done.txt"
+    path.write_text("DB:Notebook:database\nnote-hash\n")
+    progress = DoneFile(path)
+    assert progress.get_database("Notebook") == "database"
+    progress.add_database("Notebook", "database", "source")
+    progress = DoneFile(path)
+    assert progress.get_database("Notebook") == "database"
+    assert progress.data_sources["database"] == "source"
+    assert "note-hash" in progress

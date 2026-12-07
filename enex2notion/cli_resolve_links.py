@@ -122,7 +122,7 @@ def resolve_links_command(wrapper: NotionAPIWrapper, root_id: str, args):
             batch_size=500,
             batch_callback=ws_batch_handler
         )
-        print(f"  Found {len(all_pages)} total workspace pages")
+        print(f"  Found {len(all_pages)} pages and databases through Notion Search and database queries")
         
         # Find Exceptions page ID
         print(f"  Step 2/2: Removing Exceptions page and its descendants...")
@@ -154,18 +154,7 @@ def resolve_links_command(wrapper: NotionAPIWrapper, root_id: str, args):
                         to_remove.add(db_id)
                         # Get all database rows (maintenance database entries)
                         try:
-                            start_cursor = None
-                            while True:
-                                response = wrapper.client.databases.query(
-                                    database_id=db_id,
-                                    start_cursor=start_cursor,
-                                    page_size=100
-                                )
-                                for page in response.get("results", []):
-                                    to_remove.add(page["id"])
-                                if not response.get("has_more"):
-                                    break
-                                start_cursor = response.get("next_cursor")
+                            to_remove.update(page["id"] for page in wrapper.iter_database_pages(db_id))
                         except Exception as e:
                             logger.warning(f"Failed to get database rows for {db_id}: {e}")
             except Exception as e:
@@ -301,7 +290,7 @@ def resolve_links_command(wrapper: NotionAPIWrapper, root_id: str, args):
         if not title:
             try:
                 # Fallback: fetch title directly from Notion using robust extractor
-                page_obj = wrapper.client.pages.retrieve(page_id=single_page_id)
+                page_obj = wrapper.get_page(single_page_id)
                 title = _extract_page_title(page_obj) or ""
                 if title:
                     id_to_title[single_page_id] = title
@@ -403,14 +392,14 @@ def resolve_links_command(wrapper: NotionAPIWrapper, root_id: str, args):
     def _get_import_source(page_id: str) -> str:
         """Retrieve the parent page or database name for a given page."""
         try:
-            page_obj = wrapper.client.pages.retrieve(page_id=page_id)
+            page_obj = wrapper.get_page(page_id)
             parent = page_obj.get("parent", {})
             parent_type = parent.get("type")
             if parent_type == "page_id":
                 parent_id = parent.get("page_id")
                 return id_to_title.get(parent_id, "Unknown Page")
-            elif parent_type == "database_id":
-                parent_id = parent.get("database_id")
+            elif parent_type in {"database_id", "data_source_id"}:
+                parent_id = wrapper.get_parent_database_id(parent)
                 return id_to_title.get(parent_id, "Unknown Database")
             elif parent_type == "workspace":
                 return "Workspace Root"

@@ -163,7 +163,7 @@ def test_rejected_nested_images_mark_import_partial_and_keep_valid_content():
         else block["paragraph"]["rich_text"][0]["text"]["content"]
         for block in children_uploaded
     ] == [INVALID_IMAGE_URL_WARNING, "https://example.com/good.png", INVALID_IMAGE_URL_WARNING, "After images"]
-    assert wrapper.client.pages.update.call_args.kwargs["properties"]["Partial Import"] == {"checkbox": True}
+    assert wrapper.update_page_properties.call_args.args[1]["Partial Import"] == {"checkbox": True}
 
 
 def test_mixed_validation_errors_still_stop_block_upload():

@@ -23,28 +23,26 @@ class DoneFile(object):
     """Tracks uploaded notes and created databases to support resume.
     
     Format:
-    - Lines starting with 'DB:' store database mappings: DB:notebook_name:database_id
+    - Lines starting with 'DB:' store notebook database and optional data source IDs
     - Other lines are note hashes (40 char hex strings)
     """
     def __init__(self, path: Path):
         self.path = path
         self.done_hashes = set()
         self.databases = {}  # notebook_name -> database_id
-
-        # Ensure the parent directory exists
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self.data_sources = {}  # database_id -> data_source_id
 
         try:
             with open(path, "r") as f:
                 for line in f:
                     line = line.strip()
                     if line.startswith("DB:"):
-                        # Parse database mapping: DB:notebook_name:database_id
-                        parts = line.split(":", 2)
-                        if len(parts) == 3:
-                            notebook_name = parts[1]
-                            database_id = parts[2]
+                        parts = line.split(":", 3)
+                        if len(parts) >= 3:
+                            _, notebook_name, database_id, *source = parts
                             self.databases[notebook_name] = database_id
+                            if source:
+                                self.data_sources[database_id] = source[0]
                     elif line:  # Note hash
                         self.done_hashes.add(line)
         except FileNotFoundError:
@@ -70,14 +68,19 @@ class DoneFile(object):
         """
         return self.databases.get(notebook_name)
     
-    def add_database(self, notebook_name, database_id):
+    def add_database(self, notebook_name, database_id, data_source_id=None):
         """Record a database creation for a notebook."""
+        if self.databases.get(notebook_name) == database_id and self.data_sources.get(database_id) == data_source_id:
+            return
         self.databases[notebook_name] = database_id
+        if data_source_id is not None:
+            self.data_sources[database_id] = data_source_id
         
         # Ensure parent directory exists
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a") as f:
-            f.write(f"DB:{notebook_name}:{database_id}\n")
+            suffix = f":{data_source_id}" if data_source_id is not None else ""
+            f.write(f"DB:{notebook_name}:{database_id}{suffix}\n")
 
 
 class EnexUploader(object):
@@ -168,7 +171,9 @@ class EnexUploader(object):
                 self.notebook_root, self.notebook_schema = result
                 # Store database ID in done file for future runs
                 if isinstance(self.done_hashes, DoneFile):
-                    self.done_hashes.add_database(notebook_name, self.notebook_root)
+                    self.done_hashes.add_database(
+                        notebook_name, self.notebook_root, self.wrapper.notebook_data_source(self.notebook_root),
+                    )
             else:
                 self.notebook_root = result
                 self.notebook_schema = None
@@ -230,7 +235,6 @@ class EnexUploader(object):
     def _load_existing_signatures(self):
         self.existing_signatures.clear()
         if self.mode == "DB":
-            pages = self.wrapper.list_database_pages(self.notebook_root)
             schema = self.notebook_schema or {}
             title_name = next(
                 (name for name, prop in schema.items() if prop.get("type") == "title" or "title" in prop),
@@ -242,6 +246,7 @@ class EnexUploader(object):
             )
             if title_name is None or updated_name is None:
                 return
+            pages = self.wrapper.list_database_pages(self.notebook_root, property_names=(title_name, updated_name))
             for page in pages:
                 properties = page.get("properties", {})
                 title = self._property_text(properties.get(title_name, {}))
@@ -439,14 +444,19 @@ class EnexUploader(object):
                 logger.info(f"Using existing database from progress file: {cached_db_id}")
                 # Fetch the schema for the existing database
                 try:
-                    database = self.wrapper.get_database(cached_db_id)
+                    database = self.wrapper.get_database(
+                        cached_db_id, data_source_id=self.done_hashes.data_sources.get(cached_db_id),
+                    )
+                    if database.get("parent", {}).get("page_id") != self.root_id:
+                        raise ValueError("Cached notebook database belongs to a different root page")
+                    if any(database.get(field) for field in ("archived", "is_archived", "in_trash")):
+                        raise ValueError("Cached notebook database is archived or in trash")
                     schema = database.get("properties", {})
                     logger.debug(f"Retrieved schema with {len(schema)} properties")
                     return (cached_db_id, schema)
                 except Exception as e:
-                    logger.warning(f"Failed to retrieve cached database {cached_db_id}: {e}")
-                    logger.warning("Will search for or create a new database")
-                    # Continue to normal search/create flow
+                    logger.error(f"Could not use cached database {cached_db_id}: {e}")
+                    raise NoteUploadFailException from e
 
         error_message = f"Failed to get notebook root for '{notebook_title}'"
         get_func = get_notebook_database if self.mode == "DB" else get_notebook_page

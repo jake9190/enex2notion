@@ -1,14 +1,8 @@
 import hashlib
 import json
-import time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
-
-import requests
-
-from enex2notion.notion_api_wrapper import NOTION_API_VERSION
-
 
 def timestamp(value):
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -35,7 +29,7 @@ def belongs_to(value, parent_id):
     parent = value.get("parent", {})
     if parent_id is None:
         return parent.get("type") == "workspace"
-    return any(same_id(parent.get(key), parent_id) for key in ("page_id", "database_id"))
+    return any(same_id(parent.get(key), parent_id) for key in ("page_id", "database_id", "data_source_id"))
 
 
 class ImportRemote:
@@ -43,58 +37,21 @@ class ImportRemote:
         self.wrapper = wrapper
 
     def call(self, function, **kwargs):
-        time.sleep(self.wrapper._rate_limit_delay)
-        return self.wrapper._retry_on_rate_limit(function, **kwargs)
-
-    def paginate(self, function, **kwargs):
-        results = []
-        while True:
-            response = self.call(function, **kwargs)
-            results.extend(response.get("results", []))
-            if not response.get("has_more"):
-                return results
-            cursor = response.get("next_cursor")
-            if not cursor or cursor == kwargs.get("start_cursor"):
-                raise RuntimeError("Notion pagination did not advance")
-            kwargs["start_cursor"] = cursor
+        return self.wrapper._retry_on_rate_limit(function, _read=True, **kwargs)
 
     def search(self, title):
-        def search_page(**body):
-            response = requests.post(
-                "https://api.notion.com/v1/search",
-                json=body,
-                headers={"Notion-Version": NOTION_API_VERSION, "Authorization": f"Bearer {self.wrapper._auth_token}"},
-                timeout=60,
-            )
-            response.raise_for_status()
-            return response.json()
-
-        return [
-            item for item in self.paginate(search_page, query=title, page_size=100)
-            if object_title(item) == title and not item.get("archived") and not item.get("in_trash")
-        ]
+        return self.wrapper.search_pages(title, include_databases=True)
 
     def page(self, page_id):
-        return self.call(self.wrapper.client.pages.retrieve, page_id=page_id)
+        return self.wrapper.get_page(page_id)
 
     def children(self, block_id):
-        return self.paginate(self.wrapper.client.blocks.children.list, block_id=block_id, page_size=100)
+        return list(self.wrapper.list_children(block_id))
 
     def notebook_pages(self, notebook_id, mode):
         if mode == "PAGE":
             return [self.page(block["id"]) for block in self.children(notebook_id) if block["type"] == "child_page"]
-
-        def query(**body):
-            response = requests.post(
-                f"https://api.notion.com/v1/databases/{notebook_id}/query",
-                json=body,
-                headers={"Notion-Version": NOTION_API_VERSION, "Authorization": f"Bearer {self.wrapper._auth_token}"},
-                timeout=60,
-            )
-            response.raise_for_status()
-            return response.json()
-
-        return self.paginate(query, page_size=100)
+        return self.wrapper.list_database_pages(notebook_id)
 
     def snapshot(self, page_id):
         def tree(parent_id):
@@ -107,7 +64,7 @@ class ImportRemote:
             return blocks
 
         page = self.page(page_id)
-        if page.get("archived") or page.get("in_trash"):
+        if page.get("archived") or page.get("is_archived") or page.get("in_trash"):
             raise ValueError("Page is archived or in trash")
         blocks = tree(page_id)
         after = self.page(page_id)
@@ -116,10 +73,10 @@ class ImportRemote:
         return {"page": after, "blocks": blocks}
 
     def archive(self, block_id, archived=True):
-        return self.call(self.wrapper.client.blocks.update, block_id=block_id, archived=archived)
+        return self.wrapper.update_block(block_id, {"in_trash": archived})
 
     def update_properties(self, page_id, properties):
-        return self.call(self.wrapper.client.pages.update, page_id=page_id, properties=properties)
+        return self.wrapper.update_page_properties(page_id, properties)
 
 
 def edit_signature(snapshot):

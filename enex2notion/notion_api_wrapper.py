@@ -1,333 +1,204 @@
-"""Wrapper for official Notion API.
-
-Provides abstraction layer for page/database/block operations
-using the official notion-client package with Integration tokens.
-
-Note: Database creation uses raw requests due to notion-client 2.7.0 bug
-that silently drops the 'properties' parameter.
-"""
+"""Notion API operations, pacing, and retries for an import connection."""
+import json
 import logging
+import random
 import time
-from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import PurePath
+from threading import Lock
 from typing import Any
 
 import requests
 from notion_client import Client
-from notion_client.errors import APIResponseError
-from requests.exceptions import ConnectionError, Timeout
+from notion_client.errors import APIResponseError, HTTPResponseError, RequestTimeoutError
 
 logger = logging.getLogger(__name__)
 
-NOTION_API_VERSION = "2022-06-28"
-
-
-def _retry_on_transient_errors(func: Callable, max_retries: int = 3, initial_delay: float = 1.0) -> Any:
-    """Retry a function call on transient errors with exponential backoff.
-    
-    Args:
-        func: Function to call
-        max_retries: Maximum number of retry attempts
-        initial_delay: Initial delay in seconds (doubles each retry)
-    
-    Returns:
-        Function result
-    
-    Raises:
-        Last exception if all retries exhausted
-    """
-    delay = initial_delay
-    last_exception = None
-    
-    for attempt in range(max_retries + 1):
-        try:
-            return func()
-        except (Timeout, ConnectionError, APIResponseError) as e:
-            last_exception = e
-            
-            # Check if error is transient (retryable)
-            is_transient = False
-            error_str = str(e).lower()
-            
-            if isinstance(e, (Timeout, ConnectionError)):
-                is_transient = True
-            elif isinstance(e, APIResponseError):
-                # Retry on 502 (Bad Gateway), 503 (Service Unavailable), 429 (Rate Limit)
-                if hasattr(e, 'code'):
-                    is_transient = e.code in [502, 503, 429, 500]
-                else:
-                    is_transient = any(x in error_str for x in ['502', '503', '429', '500', 'bad gateway', 'timeout'])
-            
-            if is_transient and attempt < max_retries:
-                logger.warning(f"Transient error (attempt {attempt + 1}/{max_retries + 1}): {e}")
-                logger.info(f"Retrying in {delay:.1f}s...")
-                time.sleep(delay)
-                delay *= 2  # Exponential backoff
-            else:
-                # Non-transient error or max retries reached
-                if attempt >= max_retries:
-                    logger.error(f"Max retries ({max_retries}) exhausted. Last error: {e}")
-                raise
-    
-    # Should not reach here, but raise last exception if we somehow do
-    raise last_exception
+NOTION_API_VERSION = "2026-12-01"
 
 
 class NotionAPIWrapper:
-    """Wrapper around official Notion API client."""
+    """Use one request policy for SDK calls and uploads."""
 
     def __init__(self, auth_token: str):
-        """Initialize with Integration token.
+        self.client = Client(
+            auth=auth_token, timeout_ms=600000, notion_version=NOTION_API_VERSION, retry=False,
+        )
+        self._auth_token = auth_token
+        self.max_file_upload_size: int | None = None
+        self.is_internal_connection = False
+        self._rate_limit_delay = 0.35
+        self._request_lock = Lock()
+        self._next_request_at = 0.0
+        self._retry_at = 0.0
+        self._max_retries = 6
+        self._max_wait_time = 1500
+        self._database_sources: dict[str, str] = {}
 
-        Args:
-            auth_token: Notion Integration token (starts with secret_)
-        """
-        # Increase timeout for large file uploads and slow blocks (default is 60s)
-        self.client = Client(auth=auth_token, timeout_ms=600000, notion_version=NOTION_API_VERSION)  # 10 minutes
-        self._auth_token = auth_token  # Store for raw API calls
-        self._rate_limit_delay = 0.35  # ~3 requests/second
-        self._max_retries = 6  # Maximum retry attempts for rate limit errors
-        self._max_wait_time = 1500  # 25 minutes in seconds
+    def _pace_request(self, deadline):
+        with self._request_lock:
+            now = time.monotonic()
+            ready_at = max(self._next_request_at, self._retry_at)
+            if ready_at > deadline:
+                raise TimeoutError("Notion's connection cooldown exceeds the request retry budget")
+            if ready_at > now:
+                time.sleep(ready_at - now)
+            self._next_request_at = time.monotonic() + self._rate_limit_delay
 
-    def _retry_on_rate_limit(self, func, *args, **kwargs):
-        """Retry rate limit responses with exponential backoff.
-        
-        Honors the server's Retry-After header when present; otherwise uses progressive
-        backoff of 1s, 2s, 4s, then 5min intervals. Gives up after 25 minutes total wait time.
-        
-        Other errors (timeouts, connection issues, 500s, etc.) are raised immediately
-        and should be handled by the caller if retry is desired.
-        
-        Args:
-            func: Function to call
-            *args, **kwargs: Arguments to pass to function
-            
-        Returns:
-            Function result
-            
-        Raises:
-            APIResponseError: If all retries exhausted or non-rate-limit error
-        """
-        total_wait_time = 0
-        
+    def _retry_on_rate_limit(self, func, *args, _read=False, **kwargs):
+        deadline = time.monotonic() + self._max_wait_time
         for attempt in range(self._max_retries):
+            self._pace_request(deadline)
             try:
-                result = func(*args, **kwargs)
-                # Log success if we had previous rate limit failures
-                if attempt > 0:
-                    logger.info("✓ Retry successful after rate limit")
-                return result
-            except APIResponseError as e:
-                rate_limit_reason = (getattr(e, "additional_data", None) or {}).get("rate_limit_reason")
-                if e.status != 429 or rate_limit_reason == "public_api_request_blocked":
-                    raise
-                
-                # Prefer the server's Retry-After value; otherwise use progressive backoff.
-                headers = getattr(e, "headers", {}) or {}
-                retry_after = headers.get("Retry-After") or headers.get("retry-after")
-                wait_time = None
-                if retry_after is not None:
+                return func(*args, **kwargs)
+            except (HTTPResponseError, RequestTimeoutError, requests.ConnectionError, requests.Timeout) as error:
+                status = getattr(error, "status", None)
+                details = getattr(error, "additional_data", None) or {}
+                if status == 529 and not details:
                     try:
-                        wait_time = max(0, float(retry_after))
+                        payload = json.loads(error.body)
                     except (TypeError, ValueError):
-                        try:
-                            retry_at = parsedate_to_datetime(retry_after)
-                            if retry_at.tzinfo is None:
-                                retry_at = retry_at.replace(tzinfo=UTC)
-                            wait_time = max(0, (retry_at - datetime.now(UTC)).total_seconds())
-                        except (TypeError, ValueError, OverflowError):
-                            pass
+                        payload = {}
+                    if isinstance(payload, dict):
+                        details = payload.get("additional_data") or {}
+                throttled = status in (429, 529)
+                transient_read = _read and status in (None, 500, 502, 503, 504)
+                if status == 403 and details.get("block_limit") == "block_creation":
+                    logger.error("Notion workspace has reached its block creation limit")
+                if details.get("rate_limit_reason") == "public_api_request_blocked" or not (
+                    throttled or transient_read
+                ):
+                    raise
+                headers = getattr(error, "headers", {})
+                retry_after = headers.get("Retry-After") or details.get("retry_after")
+                delay = self._retry_delay(retry_after, attempt)
+                retry_at = time.monotonic() + delay
+                if throttled:
+                    with self._request_lock:
+                        self._retry_at = max(self._retry_at, retry_at)
+                if attempt + 1 == self._max_retries or retry_at > deadline:
+                    raise
+                if not throttled:
+                    time.sleep(delay)
+        raise AssertionError("Retry policy must attempt the request at least once")
 
-                if wait_time is None:
-                    if attempt < 3:
-                        wait_time = 2 ** attempt  # 1s, 2s, 4s
-                    else:
-                        wait_time = 300  # 5 minutes
-                
-                # Check if we would exceed max wait time
-                if total_wait_time + wait_time > self._max_wait_time:
-                    logger.error(
-                        f"Rate limiting has persisted for {total_wait_time / 60:.1f} minutes. "
-                        f"Exceeded maximum wait time of {self._max_wait_time / 60:.0f} minutes. "
-                        "Please restart the import later when rate limits have reset."
-                    )
-                    raise
-                
-                # Last attempt check
-                if attempt == self._max_retries - 1:
-                    logger.error(
-                        f"Rate limiting persisted after {self._max_retries} retry attempts. "
-                        "Please restart the import later when rate limits have reset."
-                    )
-                    raise
-                
-                # Log warning and wait
-                wait_description = f"{wait_time:.0f} seconds" if wait_time < 60 else f"{wait_time / 60:.1f} minutes"
-                logger.warning(
-                    f"Rate limited by Notion API (attempt {attempt + 1}/{self._max_retries}). "
-                    f"Waiting {wait_description} before retry..."
-                )
-                time.sleep(wait_time)
-                total_wait_time += wait_time
-        
-        # Should never reach here, but just in case
-        raise APIResponseError("rate_limited", 429, "Max retries exhausted", {}, "")
+    @staticmethod
+    def _retry_delay(retry_after, attempt):
+        if retry_after is not None:
+            try:
+                return max(0, int(retry_after))
+            except (TypeError, ValueError):
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=UTC)
+                    return max(0, (retry_at - datetime.now(UTC)).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        return min(2 ** attempt, 30) + random.uniform(0, 0.25)
+
+    def _create_or_retrieve(self, create, retrieve, **kwargs):
+        try:
+            return self._retry_on_rate_limit(create, **kwargs)
+        except HTTPResponseError as error:
+            committed_id = (error.additional_data or {}).get("committed_resource_id")
+            if error.status != 503 or not committed_id:
+                raise
+            return retrieve(committed_id)
+
+    def get_page(self, page_id):
+        return self._retry_on_rate_limit(self.client.pages.retrieve, page_id=page_id, _read=True)
+
+    def update_page_properties(self, page_id, properties):
+        validate_page_properties(properties)
+        return self._retry_on_rate_limit(self.client.pages.update, page_id=page_id, properties=properties)
+
+    def get_identity(self):
+        return self._retry_on_rate_limit(self.client.users.me, _read=True)
+
+    def _paginate(self, endpoint, **kwargs):
+        cursor = None
+        while True:
+            options = {"start_cursor": cursor} if cursor is not None else {}
+            response = self._retry_on_rate_limit(endpoint, _read=True, **kwargs, **options)
+            if (response.get("request_status") or {}).get("type") == "incomplete":
+                raise RuntimeError("Notion capped the query results. Narrow the query before continuing.")
+            yield from response["results"]
+            if not response.get("has_more"):
+                return
+            next_cursor = response.get("next_cursor")
+            if not next_cursor or next_cursor == cursor:
+                raise RuntimeError("Notion pagination did not advance")
+            cursor = next_cursor
 
     def search_pages(self, title: str, include_databases: bool = False) -> list[dict[str, Any]]:
-        """Search for pages and optionally databases by title.
+        options = {"query": title, "page_size": 100}
+        if not include_databases:
+            options["filter"] = {"property": "object", "value": "page"}
+        matches = {}
+        for item in self._paginate(self.client.search, **options):
+            if item.get("object") == "data_source" and include_databases:
+                database_id = item["parent"]["database_id"]
+                if database_id in matches:
+                    continue
+                item = self.get_database_container(database_id)
+            if item.get("object") in {"page", "database"} and _extract_page_title(item) == title:
+                if not any(item.get(field) for field in ("archived", "is_archived", "in_trash")):
+                    matches[item["id"]] = item
+        return list(matches.values())
 
-        Args:
-            title: Page/database title to search for
-            include_databases: If True, also search for databases
+    def list_children(self, block_id):
+        return self._paginate(self.client.blocks.children.list, block_id=block_id, page_size=100)
 
-        Returns:
-            List of matching page/database objects
-        """
-        try:
-            # Search without filter to get both pages and databases
-            logger.debug(f"Searching for '{title}' (include_databases={include_databases})")
-            response = self._retry_on_rate_limit(self.client.search, query=title)
-            results = response.get("results", [])
-            logger.debug(f"  Raw search returned {len(results)} results")
-            
-            # Debug: show all results
-            for i, r in enumerate(results):
-                obj_type = r.get("object")
-                obj_id = r.get("id")
-                if obj_type == "database":
-                    obj_title = r.get("title", [{}])[0].get("plain_text", "<no title>")
-                else:
-                    obj_title = r.get("properties", {}).get("title", {}).get("title", [{}])[0].get("plain_text", "<no title>")
-                logger.debug(f"    [{i}] type={obj_type}, id={obj_id}, title={obj_title}")
-            
-            # Filter by object type if specified
-            if not include_databases:
-                results = [r for r in results if r.get("object") == "page"]
-                logger.debug(f"  After filtering to pages only: {len(results)} results")
-            
-            # Match title
-            matched = []
-            for r in results:
-                # For databases, check title array
-                if r.get("object") == "database":
-                    db_title = r.get("title", [])
-                    if db_title and len(db_title) > 0:
-                        plain_text = db_title[0].get("plain_text")
-                        logger.debug(f"  Checking database: '{plain_text}' == '{title}' ? {plain_text == title}")
-                        if plain_text == title:
-                            matched.append(r)
-                # For pages, check properties.title
-                elif r.get("object") == "page":
-                    page_title = r.get("properties", {}).get("title", {}).get("title", [{}])
-                    if page_title and len(page_title) > 0:
-                        plain_text = page_title[0].get("plain_text")
-                        logger.debug(f"  Checking page: '{plain_text}' == '{title}' ? {plain_text == title}")
-                        if plain_text == title:
-                            matched.append(r)
-            
-            logger.debug(f"  Final matched results: {len(matched)}")
-            return matched
-        except APIResponseError as e:
-            logger.error(f"Search failed: {e}")
-            return []
+    def find_children(self, parent_id, title, kind):
+        if parent_id is None:
+            return [
+                item for item in self.search_pages(title, include_databases=kind == "database")
+                if item["object"] == kind and item.get("parent", {}).get("type") == "workspace"
+            ]
+        block_kind = f"child_{kind}"
+        return [
+            {"id": block["id"], "object": kind, "parent": {"type": "page_id", "page_id": parent_id},
+             "title": [{"plain_text": title}]}
+            for block in self.list_children(parent_id)
+            if block["type"] == block_kind and block[block_kind].get("title") == title
+            and not any(block.get(field) for field in ("archived", "is_archived", "in_trash"))
+        ]
 
     def create_page(self, parent_id: str | None, title: str, properties: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Create a new page.
-
-        Args:
-            parent_id: Parent page/database ID
-            title: Page title
-            properties: Additional properties (for database pages - will replace default)
-
-        Returns:
-            Created page object
-        """
-        if properties:
-            # Creating a page in a database; if parent_id is None, create in workspace
-            if parent_id:
-                parent = {"type": "database_id", "database_id": parent_id}
-            else:
-                parent = {"type": "workspace", "workspace": True}
-            page_data = {
-                "parent": parent,
-                "properties": properties,
-            }
-        else:
-            # Creating a regular page; if parent_id is None, create as top-level in workspace
-            if parent_id:
-                parent = {"type": "page_id", "page_id": parent_id}
-            else:
-                parent = {"type": "workspace", "workspace": True}
-            page_data = {
-                "parent": parent,
-                "properties": {
-                    "title": {
-                        "title": [{"type": "text", "text": {"content": title}}]
-                    }
-                },
-            }
-
-        time.sleep(self._rate_limit_delay)
-        return self._retry_on_rate_limit(self.client.pages.create, **page_data)
-
-    def create_database(
-        self, parent_id: str | None, title: str, properties_schema: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Create a new database.
-
-        Args:
-            parent_id: Parent page ID
-            title: Database title
-            properties_schema: Database properties schema
-
-        Returns:
-            Created database object
-            
-        Note: Uses raw requests instead of notion-client due to library bug
-              that drops the 'properties' parameter in version 2.7.0
-        """
-        if parent_id:
+        if properties is not None and parent_id is not None:
+            source_id = self.notebook_data_source(parent_id)
+            parent = {"type": "data_source_id", "data_source_id": source_id}
+        elif parent_id is not None:
             parent = {"type": "page_id", "page_id": parent_id}
         else:
+            self.check_workspace_parent()
             parent = {"type": "workspace", "workspace": True}
-        database_data = {
-            "parent": parent,
-            "title": [{"type": "text", "text": {"content": title}}],
-            "properties": properties_schema,
-        }
-        
-        logger.debug(f"Creating database with {len(properties_schema)} properties")
+        if properties is None:
+            properties = {"title": {"title": [{"type": "text", "text": {"content": title}}]}}
+        validate_page_properties(properties)
+        return self._create_or_retrieve(self.client.pages.create, self.get_page, parent=parent, properties=properties)
 
-        time.sleep(self._rate_limit_delay)
-        
-        # Use raw requests API instead of notion-client
-        headers = {
-            "Authorization": f"Bearer {self._auth_token}",
-            "Content-Type": "application/json",
-            "Notion-Version": NOTION_API_VERSION,
-        }
-        
-        def _create_db_request():
-            response = requests.post(
-                "https://api.notion.com/v1/databases",
-                headers=headers,
-                json=database_data,
-                timeout=30,
-            )
-            if response.status_code != 200:
-                error_data = response.json() if response.text else {}
-                error_msg = error_data.get("message", response.text)
-                raise Exception(f"Database creation failed (HTTP {response.status_code}): {error_msg}")
-            return response
-        
-        response = self._retry_on_rate_limit(_create_db_request)
-        
-        result = response.json()
-        returned_properties = result.get('properties', {})
-        logger.debug(f"Database created successfully with ID: {result.get('id')}")
-        logger.debug(f"Response contains {len(returned_properties)} properties: {list(returned_properties.keys())}")
-        return result
+    def check_workspace_parent(self):
+        if self.is_internal_connection:
+            raise ValueError("An internal Notion connection requires a shared page as the import root")
+
+    def create_database(
+        self, parent_id: str | None, title: str, properties_schema: dict[str, Any],
+    ) -> dict[str, Any]:
+        if parent_id is None:
+            self.check_workspace_parent()
+            parent = {"type": "workspace", "workspace": True}
+        else:
+            parent = {"type": "page_id", "page_id": parent_id}
+        database = self._create_or_retrieve(
+            self.client.databases.create, self.get_database_container, parent=parent,
+            title=[{"type": "text", "text": {"content": title}}],
+            initial_data_source={"properties": properties_schema},
+        )
+        self.notebook_data_source(database["id"], database if "data_sources" in database else None)
+        return database
 
     def append_blocks(
         self, block_id: str, children: list[dict[str, Any]], max_batch: int = 100, after: str | None = None
@@ -351,8 +222,7 @@ class NotionAPIWrapper:
             params = {"block_id": block_id, "page_size": 100}
             cursors = set()
             while True:
-                time.sleep(self._rate_limit_delay)
-                existing = self._retry_on_rate_limit(self.client.blocks.children.list, **params)
+                existing = self._retry_on_rate_limit(self.client.blocks.children.list, _read=True, **params)
                 known_ids.update(block["id"].replace("-", "").lower() for block in existing["results"])
                 if not existing.get("has_more"):
                     break
@@ -364,13 +234,18 @@ class NotionAPIWrapper:
 
         for i in range(0, len(children), max_batch):
             batch = children[i : i + max_batch]
-            time.sleep(self._rate_limit_delay)
 
             try:
-                options = {"after": after} if after is not None else {}
-                response = self._retry_on_rate_limit(
-                    self.client.blocks.children.append, block_id=block_id, children=batch, **options
-                )
+                options = {"position": {"type": "after_block", "after_block": {"id": after}}} if after is not None else {}
+                try:
+                    response = self._retry_on_rate_limit(
+                        self.client.blocks.children.append, block_id=block_id, children=batch, **options
+                    )
+                except HTTPResponseError as error:
+                    child_ids = (error.additional_data or {}).get("committed_child_ids")
+                    if error.status != 503 or not child_ids or len(child_ids) != len(batch):
+                        raise
+                    response = {"results": [self.get_block(child_id) for child_id in child_ids]}
                 appended = [
                     block for block in response.get("results", [])
                     if block["id"].replace("-", "").lower() not in known_ids
@@ -403,58 +278,60 @@ class NotionAPIWrapper:
         Returns:
             Block object
         """
-        time.sleep(self._rate_limit_delay)
-        return self._retry_on_rate_limit(self.client.blocks.retrieve, block_id=block_id)
+        return self._retry_on_rate_limit(self.client.blocks.retrieve, block_id=block_id, _read=True)
 
-    def get_database(self, database_id: str) -> dict[str, Any]:
-        """Retrieve a database and its schema.
+    def get_database_container(self, database_id):
+        return self._retry_on_rate_limit(self.client.databases.retrieve, database_id=database_id, _read=True)
 
-        Args:
-            database_id: Database ID
-
-        Returns:
-            Database object with properties schema
-        """
-        time.sleep(self._rate_limit_delay)
-        return self._retry_on_rate_limit(self.client.databases.retrieve, database_id=database_id)
-
-    def list_database_pages(self, database_id: str) -> list[dict[str, Any]]:
-        """Return all direct pages in a database, preserving their properties."""
-        pages = []
-        start_cursor = None
-
-        while True:
-            time.sleep(self._rate_limit_delay)
-            payload = {"page_size": 100}
-            if start_cursor:
-                payload["start_cursor"] = start_cursor
-
-            def _query_database():
-                response = requests.post(
-                    f"https://api.notion.com/v1/databases/{database_id}/query",
-                    headers={
-                        "Authorization": f"Bearer {self._auth_token}",
-                        "Content-Type": "application/json",
-                        "Notion-Version": NOTION_API_VERSION,
-                    },
-                    json=payload,
-                    timeout=30,
+    def notebook_data_source(self, database_id, database=None):
+        if database_id not in self._database_sources:
+            if database is None:
+                database = self.get_database_container(database_id)
+            sources = database["data_sources"]
+            if len(sources) != 1:
+                title = _extract_page_title(database)
+                sources = [source for source in sources if source["name"] == title]
+            if len(sources) != 1:
+                raise ValueError(
+                    f"Cannot identify the import data source for database {database_id}. "
+                    "Give the intended data source the same unique name as its database."
                 )
-                if response.status_code != 200:
-                    try:
-                        message = response.json().get("message", response.text)
-                    except ValueError:
-                        message = response.text
-                    raise requests.HTTPError(
-                        f"Database query failed (HTTP {response.status_code}): {message}"
-                    )
-                return response
+            self._database_sources[database_id] = sources[0]["id"]
+        return self._database_sources[database_id]
 
-            data = self._retry_on_rate_limit(_query_database).json()
-            pages.extend(data.get("results", []))
-            if not data.get("has_more"):
-                return pages
-            start_cursor = data.get("next_cursor")
+    def get_database(self, database_id: str, *, data_source_id=None) -> dict[str, Any]:
+        """Return the database and the schema of its selected import data source."""
+        database = self.get_database_container(database_id)
+        if data_source_id is not None:
+            if not any(source["id"] == data_source_id for source in database["data_sources"]):
+                raise ValueError(f"Data source {data_source_id} no longer belongs to database {database_id}")
+            self._database_sources[database_id] = data_source_id
+        source_id = self.notebook_data_source(database_id, database)
+        source = self.get_data_source(source_id)
+        return {**database, "data_source_id": source_id, "properties": source["properties"]}
+
+    def get_data_source(self, source_id):
+        return self._retry_on_rate_limit(self.client.data_sources.retrieve, data_source_id=source_id, _read=True)
+
+    def get_parent_database_id(self, parent):
+        if database_id := parent.get("database_id"):
+            return database_id
+        return self.get_data_source(parent["data_source_id"])["parent"]["database_id"]
+
+    def iter_data_source_pages(self, source_id, property_names=()):
+        options = {"filter_properties": list(property_names)} if property_names else {}
+        return self._paginate(
+            self.client.data_sources.query, data_source_id=source_id, result_type="page", page_size=100, **options,
+        )
+
+    def list_database_pages(self, database_id: str, property_names=()) -> list[dict[str, Any]]:
+        """List pages in the data source selected for an imported notebook."""
+        return list(self.iter_data_source_pages(self.notebook_data_source(database_id), property_names))
+
+    def iter_database_pages(self, database_id):
+        """List rows from every data source for workspace inventory and link resolution."""
+        for source in self.get_database_container(database_id)["data_sources"]:
+            yield from self.iter_data_source_pages(source["id"])
 
     def get_blocks(self, block_id: str, page_size: int = 100) -> list[dict[str, Any]]:
         """Retrieve all blocks from a page/block with pagination.
@@ -466,53 +343,21 @@ class NotionAPIWrapper:
         Returns:
             List of all block objects (recursively includes nested children)
         """
-        all_blocks = []
-        start_cursor = None
-
-        while True:
-            time.sleep(self._rate_limit_delay)
-
-            params = {"block_id": block_id, "page_size": min(page_size, 100)}
-            if start_cursor:
-                params["start_cursor"] = start_cursor
-
+        blocks = list(self._paginate(
+            self.client.blocks.children.list, block_id=block_id, page_size=min(page_size, 100),
+        ))
+        for block in blocks:
+            if not block.get("has_children"):
+                continue
             try:
-                # Wrap API call with retry logic
-                response = self._retry_on_rate_limit(self.client.blocks.children.list, **params)
-                blocks = response.get("results", [])
-                all_blocks.extend(blocks)
-
-                # Check for nested children
-                for block in blocks:
-                    if block.get("has_children"):
-                        # Recursively get children, but handle unsupported block types
-                        try:
-                            nested = self.get_blocks(block["id"], page_size)
-                            # Store nested children in the block
-                            block["_children"] = nested
-                        except APIResponseError as e:
-                            # Check if it's an unsupported block type error
-                            error_msg = str(e).lower()
-                            if "not supported via the api" in error_msg:
-                                block_type = block.get("type", "unknown")
-                                logger.warning(f"Skipping unsupported block type '{block_type}' (block {block['id']}): {e}")
-                                # Mark block as having unsupported children so we can skip it later
-                                block["_unsupported"] = True
-                                block["_children"] = []
-                            else:
-                                # Re-raise if it's a different error
-                                raise
-
-                # Check if there are more pages
-                if not response.get("has_more"):
-                    break
-
-                start_cursor = response.get("next_cursor")
-            except APIResponseError as e:
-                logger.error(f"Failed to retrieve blocks from {block_id}: {e}")
-                raise
-
-        return all_blocks
+                block["_children"] = self.get_blocks(block["id"], page_size)
+            except APIResponseError as error:
+                if "not supported via the api" not in str(error).lower():
+                    raise
+                logger.warning("Skipping unsupported %s block %s: %s", block["type"], block["id"], error)
+                block["_unsupported"] = True
+                block["_children"] = []
+        return blocks
 
     def update_block(self, block_id: str, block_data: dict[str, Any]) -> dict[str, Any]:
         """Update an existing block.
@@ -524,7 +369,6 @@ class NotionAPIWrapper:
         Returns:
             Updated block object
         """
-        time.sleep(self._rate_limit_delay)
 
         try:
             return self._retry_on_rate_limit(self.client.blocks.update, block_id=block_id, **block_data)
@@ -534,9 +378,8 @@ class NotionAPIWrapper:
 
     def delete_block(self, block_id: str) -> dict[str, Any]:
         """Archive (delete) a block or page by ID."""
-        time.sleep(self._rate_limit_delay)
         try:
-            return self._retry_on_rate_limit(self.client.blocks.delete, block_id=block_id)
+            return self._retry_on_rate_limit(self.client.blocks.delete, block_id=block_id, _read=True)
         except APIResponseError as e:
             logger.error(f"Failed to delete block {block_id}: {e}")
             raise
@@ -558,8 +401,7 @@ class NotionAPIWrapper:
 
         try:
             # Get the root page itself
-            time.sleep(self._rate_limit_delay)
-            root_page = self._retry_on_rate_limit(self.client.pages.retrieve, page_id=root_id)
+            root_page = self._retry_on_rate_limit(self.client.pages.retrieve, page_id=root_id, _read=True)
             root_title = _extract_page_title(root_page)
             if root_title:
                 title_map[root_title] = root_id
@@ -616,8 +458,7 @@ class NotionAPIWrapper:
             
             try:
                 # Get the page itself
-                time.sleep(self._rate_limit_delay)
-                page = self._retry_on_rate_limit(self.client.pages.retrieve, page_id=page_id)
+                page = self._retry_on_rate_limit(self.client.pages.retrieve, page_id=page_id, _read=True)
                 page_title = _extract_page_title(page) or ""
                 all_pages[page_id] = page_title
                 batch[page_id] = page_title
@@ -681,68 +522,36 @@ class NotionAPIWrapper:
     def list_all_accessible_pages_batched(
         self, batch_size: int = 500, batch_callback=None, exclude_db_titles=None
     ) -> dict[str, str]:
-        """Enumerate all pages and databases accessible to the integration.
-
-        Uses the Notion search API (no query) to page through all accessible objects,
-        then expands each database to include all of its records.
-
-        Args:
-            batch_size: Number of pages per batch
-            batch_callback: Optional callback for batched results
-            exclude_db_titles: Optional set of database titles to skip expanding (and their children)
-
-        Returns id->title map.
-        """
+        """List pages that Search discovers, plus rows of discovered databases."""
         all_pages: dict[str, str] = {}
         batch: dict[str, str] = {}
-        start_cursor = None
-        while True:
-            time.sleep(self._rate_limit_delay)
-            try:
-                resp = self._retry_on_rate_limit(self.client.search, start_cursor=start_cursor, page_size=100)
-                results = resp.get("results", [])
-                for obj in results:
-                    obj_id = obj.get("id")
-                    obj_type = obj.get("object")
-                    title = ""
-                    if obj_type == "page":
-                        title = _extract_page_title(obj) or ""
-                        all_pages[obj_id] = title
-                        batch[obj_id] = title
-                        
-                        # Selectively recurse into pages that are known to contain maintenance databases
-                        # This avoids recursing into all 8000+ pages (which would be very slow)
-                        CONTAINER_PAGES = {"Exceptions"}  # Pages that contain child databases
-                        if title in CONTAINER_PAGES:
-                            self._collect_pages_recursive_batched(obj_id, all_pages, batch, batch_size, batch_callback, exclude_db_titles)
-                    elif obj_type == "database":
-                        # capture database title and expand records
-                        tarr = obj.get("title", [])
-                        if tarr:
-                            title = tarr[0].get("plain_text", "")
-                        
-                        # Check if this database should be excluded
-                        if exclude_db_titles and title in exclude_db_titles:
-                            print(f"  ⊗ Skipping maintenance database: {title}")
-                            logger.info(f"Skipping maintenance database: {title}")
-                            # Still add the database itself, but don't expand its children
-                            all_pages[obj_id] = title
-                            batch[obj_id] = title
-                        else:
-                            all_pages[obj_id] = title
-                            batch[obj_id] = title
-                            # expand database records (this includes all rows)
-                            self._list_database_pages_batched(obj_id, all_pages, batch, batch_size, batch_callback, exclude_db_titles)
-                    # flush batch
-                    if len(batch) >= batch_size and batch_callback:
-                        batch_callback(batch.copy())
-                        batch.clear()
-                if not resp.get("has_more"):
-                    break
-                start_cursor = resp.get("next_cursor")
-            except APIResponseError as e:
-                logger.warning(f"Search pagination failed: {e}")
-                break
+        for item in self._paginate(self.client.search, page_size=100):
+            if any(item.get(field) for field in ("archived", "is_archived", "in_trash")):
+                continue
+            if item["object"] == "page":
+                page_id = item["id"]
+                if page_id in all_pages:
+                    continue
+                title = _extract_page_title(item)
+                all_pages[page_id] = batch[page_id] = title
+                if title == "Exceptions":
+                    self._collect_pages_recursive_batched(
+                        page_id, all_pages, batch, batch_size, batch_callback, exclude_db_titles,
+                    )
+            elif item["object"] == "data_source":
+                database_id = item["parent"]["database_id"]
+                if database_id in all_pages:
+                    continue
+                database = self.get_database_container(database_id)
+                title = _extract_page_title(database)
+                all_pages[database_id] = batch[database_id] = title
+                if not exclude_db_titles or title not in exclude_db_titles:
+                    self._list_database_pages_batched(
+                        database_id, all_pages, batch, batch_size, batch_callback, exclude_db_titles,
+                    )
+            if len(batch) >= batch_size and batch_callback:
+                batch_callback(batch.copy())
+                batch.clear()
         if batch and batch_callback:
             batch_callback(batch.copy())
         return all_pages
@@ -750,62 +559,16 @@ class NotionAPIWrapper:
     def _list_database_pages_batched(
         self, database_id: str, all_pages: dict, batch: dict, batch_size: int, batch_callback, exclude_db_titles=None
     ):
-        """List database pages with batching support."""
-        start_cursor = None
-        
-        while True:
-            time.sleep(self._rate_limit_delay)
-            
-            headers = {
-                "Authorization": f"Bearer {self._auth_token}",
-                "Content-Type": "application/json",
-                "Notion-Version": NOTION_API_VERSION,
-            }
-            
-            payload = {"page_size": 100}
-            if start_cursor:
-                payload["start_cursor"] = start_cursor
-            
-            def _query_db():
-                response = requests.post(
-                    f"https://api.notion.com/v1/databases/{database_id}/query",
-                    headers=headers,
-                    json=payload,
-                    timeout=30,
-                )
-                if response.status_code != 200:
-                    error_data = response.json() if response.text else {}
-                    error_msg = error_data.get('message', response.text)
-                    raise Exception(f"Database query failed (HTTP {response.status_code}): {error_msg}")
-                return response
-            
-            try:
-                response = self._retry_on_rate_limit(_query_db)
-                
-                data = response.json()
-                pages = data.get("results", [])
-                
-                for page in pages:
-                    page_id = page["id"]
-                    page_title = _extract_page_title(page) or ""
-                    all_pages[page_id] = page_title
-                    batch[page_id] = page_title
-                    
-                    if len(batch) >= batch_size and batch_callback:
-                        batch_callback(batch.copy())
-                        batch.clear()
-                    
-                    # Recurse into database page (using batched version)
-                    self._collect_pages_recursive_batched(page_id, all_pages, batch, batch_size, batch_callback, exclude_db_titles)
-                
-                if not data.get("has_more"):
-                    break
-                
-                start_cursor = data.get("next_cursor")
-            except Exception as e:
-                logger.warning(f"Failed to query database {database_id}: {e}")
-                break
-    
+        for page in self.iter_database_pages(database_id):
+            page_id = page["id"]
+            title = _extract_page_title(page) or ""
+            all_pages[page_id] = title
+            batch[page_id] = title
+            if len(batch) >= batch_size and batch_callback:
+                batch_callback(batch.copy())
+                batch.clear()
+            self._collect_pages_recursive_batched(page_id, all_pages, batch, batch_size, batch_callback, exclude_db_titles)
+
     def _collect_pages_recursive_batched(
         self, page_id: str, all_pages: dict, batch: dict, batch_size: int, batch_callback, exclude_db_titles=None
     ):
@@ -853,97 +616,45 @@ class NotionAPIWrapper:
             logger.warning(f"Failed to traverse page {page_id}: {e}")
 
     def _list_database_pages(self, database_id: str, title_map: dict[str, str]):
-        """List all pages in a database and add to title map.
+        for page in self.iter_database_pages(database_id):
+            title = _extract_page_title(page)
+            if title:
+                title_map[title] = page["id"]
+            self.list_all_pages_recursive(page["id"], title_map)
 
-        Args:
-            database_id: Database ID
-            title_map: Title map to add pages to
-        """
-        start_cursor = None
+    def _file_upload_post(self, path, **kwargs):
+        headers = {
+            "Authorization": f"Bearer {self._auth_token}",
+            "Notion-Version": NOTION_API_VERSION,
+        }
 
-        while True:
-            time.sleep(self._rate_limit_delay)
-
-            # Use raw requests API because notion-client's data_sources.query() 
-            # doesn't work with database IDs in the current API version
-            headers = {
-                "Authorization": f"Bearer {self._auth_token}",
-                "Content-Type": "application/json",
-                "Notion-Version": NOTION_API_VERSION,
-            }
-            
-            payload = {"page_size": 100}
-            if start_cursor:
-                payload["start_cursor"] = start_cursor
-
-            def _query_db():
-                response = requests.post(
-                    f"https://api.notion.com/v1/databases/{database_id}/query",
-                    headers=headers,
-                    json=payload,
-                    timeout=30,
-                )
-                if response.status_code != 200:
-                    error_data = response.json() if response.text else {}
-                    raise APIResponseError(
-                        response.status_code,
-                        error_data.get('message', response.text),
-                        error_data
-                    )
-                return response
-
-            try:
-                response = self._retry_on_rate_limit(_query_db)
-                
-                data = response.json()
-                pages = data.get("results", [])
-
-                for page in pages:
-                    page_id = page["id"]
-                    page_title = _extract_page_title(page)
-                    if page_title:
-                        title_map[page_title] = page_id
-                    # Recurse into database page to find any nested content
-                    self.list_all_pages_recursive(page_id, title_map)
-
-                # Check if there are more pages
-                if not data.get("has_more"):
-                    break
-
-                start_cursor = data.get("next_cursor")
-            except Exception as e:
-                logger.warning(f"Failed to query database {database_id}: {e}")
-                break
-
-    @staticmethod
-    def _check_file_upload_response(response, operation: str):
-        if response.status_code == 200:
-            return response
-
-        try:
-            error_data = response.json() if response.text else {}
-        except ValueError:
-            error_data = {}
-        error_msg = error_data.get("message", response.text)
-        message = f"{operation} (HTTP {response.status_code}): {error_msg}"
-        if response.status_code == 429:
-            raise APIResponseError(
-                "rate_limited", response.status_code, message, response.headers, response.text
+        def send():
+            response = requests.post(
+                f"https://api.notion.com/v1/file_uploads{path}", headers=headers, allow_redirects=False, **kwargs,
             )
-        raise requests.HTTPError(message)
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            if response.status_code != 200:
+                raise APIResponseError(
+                    data.get("code", "http_error"), response.status_code,
+                    data.get("message") or f"Notion file upload failed (HTTP {response.status_code})",
+                    response.headers, response.text, data.get("additional_data"), data.get("request_id"),
+                )
+            return data
+
+        return self._retry_on_rate_limit(send)
 
     def upload_file(self, file_data: bytes, filename: str, mime_type: str) -> str:
         """Upload file to Notion using Direct Upload API.
 
-        Automatically uses multi-part upload for files >= 20MB, single-part for smaller files.
-        Multi-part uploads split files into 20MB chunks, supporting files of any size.
-
-        Uses the official Notion File Upload API:
-        - Single-part (< 20MB): 2 steps (create + send)
-        - Multi-part (>= 20MB): 3 steps (create + send parts + complete)
+        Uses multi-part upload above the single-part limit of 20 MiB.
 
         Args:
-            file_data: File binary data (any size supported)
+            file_data: File binary data
             filename: File name
             mime_type: MIME type (e.g. 'image/png', 'application/pdf')
 
@@ -954,12 +665,14 @@ class NotionAPIWrapper:
             Exception: If upload fails or file type is not supported by Notion
         """
         file_size_bytes = len(file_data)
+        if len(filename.encode("utf-8")) > 900:
+            raise ValueError("Notion upload filenames are limited to 900 UTF-8 bytes")
+        max_size = self.max_file_upload_size if self.max_file_upload_size is not None else 5 * 1024**3
+        if file_size_bytes > max_size:
+            raise ValueError(f"File exceeds the Notion upload limit of {max_size} bytes")
         file_size_mb = file_size_bytes / (1024 * 1024)
         
-        # Determine upload mode based on file size
-        # Use multi-part for files >= 20MB
-        CHUNK_SIZE = 20 * 1024 * 1024  # 20MB chunks
-        use_multipart = file_size_bytes >= CHUNK_SIZE
+        use_multipart = file_size_bytes > 20 * 1024 * 1024
         
         if use_multipart:
             logger.debug(f"Using multi-part upload for {filename} ({file_size_mb:.1f} MB)")
@@ -969,193 +682,59 @@ class NotionAPIWrapper:
             return self._upload_file_singlepart(file_data, filename, mime_type)
     
     def _upload_file_singlepart(self, file_data: bytes, filename: str, mime_type: str) -> str:
-        """Upload file using single-part mode (< 20MB).
-        
-        Args:
-            file_data: File binary data
-            filename: File name
-            mime_type: MIME type
-        
-        Returns:
-            File upload ID
-        """
-        
-        headers = {
-            "Authorization": f"Bearer {self._auth_token}",
-            "Content-Type": "application/json",
-            "Notion-Version": NOTION_API_VERSION,
-        }
-        
-        # Step 1: Create file upload
-        logger.debug(f"Creating single-part file upload for {filename} ({len(file_data)} bytes)")
-        time.sleep(self._rate_limit_delay)
-        
-        def _create_upload():
-            response = requests.post(
-                "https://api.notion.com/v1/file_uploads",
-                headers=headers,
-                json={
-                    "mode": "single_part",
-                    "filename": filename,
-                },
-                timeout=30,
-            )
-            return self._check_file_upload_response(response, "Failed to create file upload")
-        
-        create_response = self._retry_on_rate_limit(_create_upload)
-        
-        if create_response.status_code != 200:
-            error_data = create_response.json() if create_response.text else {}
-            error_msg = error_data.get("message", create_response.text)
-            raise Exception(
-                f"Failed to create file upload (HTTP {create_response.status_code}): {error_msg}"
-            )
-        
-        create_data = create_response.json()
-        upload_id = create_data["id"]
-        mime_type = create_data.get("content_type") or mime_type
-        logger.debug(f"  Upload ID: {upload_id}")
-        
-        # Step 2: Send file contents
-        logger.debug(f"Sending file contents")
-        time.sleep(self._rate_limit_delay)
-        
-        send_headers = {
-            "Authorization": f"Bearer {self._auth_token}",
-            "Notion-Version": NOTION_API_VERSION,
-        }
-        
-        def _send_file_contents():
-            response = requests.post(
-                f"https://api.notion.com/v1/file_uploads/{upload_id}/send",
-                headers=send_headers,
-                files={"file": (filename, file_data, mime_type)},
-                timeout=300,  # 5 minutes
-            )
-            return self._check_file_upload_response(response, "Failed to send file contents")
-
-        self._retry_on_rate_limit(_send_file_contents)
-        
-        logger.debug(f"  File uploaded successfully")
+        upload = self._file_upload_post("", json={"mode": "single_part", "filename": filename}, timeout=30)
+        upload_id = upload["id"]
+        result = self._file_upload_post(
+            f"/{upload_id}/send",
+            files={"file": (filename, file_data, upload.get("content_type") or mime_type)},
+            timeout=300,
+        )
+        self._check_uploaded(result)
         return upload_id
-    
+
     def _upload_file_multipart(self, file_data: bytes, filename: str, mime_type: str) -> str:
-        """Upload file using multi-part mode (>= 20MB).
-        
-        Splits file into 20MB chunks and uploads each part separately.
-        
-        Args:
-            file_data: File binary data
-            filename: File name
-            mime_type: MIME type
-        
-        Returns:
-            File upload ID
-        """
-        CHUNK_SIZE = 20 * 1024 * 1024  # 20MB
-        file_size = len(file_data)
-        num_chunks = (file_size + CHUNK_SIZE - 1) // CHUNK_SIZE  # Ceiling division
-        
-        logger.debug(f"Multi-part upload: {file_size} bytes in {num_chunks} chunks")
-        
-        headers = {
-            "Authorization": f"Bearer {self._auth_token}",
-            "Content-Type": "application/json",
-            "Notion-Version": NOTION_API_VERSION,
-        }
-        
-        # Step 1: Create multi-part file upload
-        logger.debug(f"Creating multi-part file upload for {filename}")
-        time.sleep(self._rate_limit_delay)
-        
-        def _create_multipart():
-            response = requests.post(
-                "https://api.notion.com/v1/file_uploads",
-                headers=headers,
-                json={
-                    "mode": "multi_part",
-                    "filename": filename,
-                    "number_of_parts": num_chunks,
-                },
-                timeout=30,
+        chunk_size = 10 * 1024 * 1024
+        part_count = (len(file_data) + chunk_size - 1) // chunk_size
+        payload = {"mode": "multi_part", "filename": filename, "number_of_parts": part_count}
+        if not PurePath(filename).suffix:
+            payload["content_type"] = mime_type
+        upload = self._file_upload_post(
+            "",
+            json=payload,
+            timeout=30,
+        )
+        upload_id = upload["id"]
+        mime_type = upload.get("content_type") or mime_type
+        for part_number, start in enumerate(range(0, len(file_data), chunk_size), start=1):
+            self._file_upload_post(
+                f"/{upload_id}/send",
+                data={"part_number": str(part_number)},
+                files={"file": (filename, file_data[start:start + chunk_size], mime_type)},
+                timeout=300,
             )
-            return self._check_file_upload_response(response, "Failed to create multi-part upload")
-        
-        create_response = self._retry_on_rate_limit(_create_multipart)
-        
-        if create_response.status_code != 200:
-            error_data = create_response.json() if create_response.text else {}
-            error_msg = error_data.get("message", create_response.text)
-            raise Exception(
-                f"Failed to create multi-part upload (HTTP {create_response.status_code}): {error_msg}"
-            )
-        
-        create_data = create_response.json()
-        upload_id = create_data["id"]
-        mime_type = create_data.get("content_type") or mime_type
-        part_urls = create_data.get("part_urls", [])
-        
-        if len(part_urls) != num_chunks:
-            raise Exception(
-                f"Expected {num_chunks} part URLs, got {len(part_urls)}"
-            )
-        
-        logger.debug(f"  Upload ID: {upload_id}, {num_chunks} parts")
-        
-        # Step 2: Upload each part
-        send_headers = {
-            "Authorization": f"Bearer {self._auth_token}",
-            "Notion-Version": NOTION_API_VERSION,
-        }
-        
-        for part_num in range(num_chunks):
-            start = part_num * CHUNK_SIZE
-            end = min(start + CHUNK_SIZE, file_size)
-            chunk_data = file_data[start:end]
-            
-            logger.debug(f"  Uploading part {part_num + 1}/{num_chunks} ({len(chunk_data)} bytes)")
-            time.sleep(self._rate_limit_delay)
-            
-            def _send_part(part_num=part_num, chunk_data=chunk_data):
-                response = requests.post(
-                    f"https://api.notion.com/v1/file_uploads/{upload_id}/send",
-                    headers=send_headers,
-                    json={"part_number": part_num},
-                    files={"file": (filename, chunk_data, mime_type)},
-                    timeout=300,
-                )
-                return self._check_file_upload_response(
-                    response, f"Failed to send part {part_num + 1}"
-                )
-
-            self._retry_on_rate_limit(_send_part)
-        
-        logger.debug(f"  All {num_chunks} parts uploaded")
-        
-        # Step 3: Complete the multi-part upload
-        logger.debug(f"Completing multi-part upload")
-        time.sleep(self._rate_limit_delay)
-        
-        def _complete_multipart():
-            response = requests.post(
-                f"https://api.notion.com/v1/file_uploads/{upload_id}/complete",
-                headers=headers,
-                json={},  # Empty body required
-                timeout=30,
-            )
-            return self._check_file_upload_response(response, "Failed to complete upload")
-        
-        complete_response = self._retry_on_rate_limit(_complete_multipart)
-        
-        if complete_response.status_code != 200:
-            error_data = complete_response.json() if complete_response.text else {}
-            error_msg = error_data.get("message", complete_response.text)
-            raise Exception(
-                f"Failed to complete upload (HTTP {complete_response.status_code}): {error_msg}"
-            )
-        
-        logger.debug(f"  Multi-part upload completed successfully")
+        result = self._file_upload_post(f"/{upload_id}/complete", json={}, timeout=30)
+        self._check_uploaded(result)
         return upload_id
+
+    @staticmethod
+    def _check_uploaded(upload):
+        if upload.get("status") != "uploaded":
+            raise ValueError(f"Notion file upload did not finish (status: {upload.get('status')})")
+
+
+def validate_page_properties(properties: dict[str, Any]) -> None:
+    """Reject source values that exceed Notion's page property write limits."""
+    for name, value in properties.items():
+        options = value.get("multi_select", [])
+        if len(options) > 100:
+            raise ValueError(f"{name!r} exceeds Notion's limit of 100 multi-select options")
+        if any("," in option.get("name", "") for option in options):
+            raise ValueError(f"{name!r} includes a multi-select option name containing a comma")
+        if len(value.get("url") or "") > 2000:
+            raise ValueError(f"{name!r} exceeds Notion's 2000-character URL limit")
+        title = value.get("title", [])
+        if len(title) > 100 or any(len(item.get("text", {}).get("content", "")) > 2000 for item in title):
+            raise ValueError(f"{name!r} exceeds Notion's title rich text limits")
 
 
 def create_notebook_database_schema() -> dict[str, Any]:
@@ -1276,15 +855,7 @@ def _extract_page_title(page: dict[str, Any]) -> str:
     Returns:
         Page title string, or empty string if not found
     """
-    # Try to get title from properties (for pages in databases or regular pages)
-    properties = page.get("properties", {})
-    
-    # Find the title property (could be named "Name", "title", etc.)
-    for prop_name, prop_value in properties.items():
-        prop_type = prop_value.get("type")
-        if prop_type == "title":
-            title_array = prop_value.get("title", [])
-            if title_array and len(title_array) > 0:
-                return title_array[0].get("plain_text", "")
-    
-    return ""
+    parts = page.get("title") or next(
+        (value["title"] for value in page.get("properties", {}).values() if "title" in value), [],
+    )
+    return "".join(part.get("plain_text", part.get("text", {}).get("content", "")) for part in parts)

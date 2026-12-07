@@ -17,6 +17,7 @@ from enex2notion.enex_types import EvernoteNote
 from enex2notion.enex_types import EvernoteResource
 from enex2notion.enex_uploader import INVALID_IMAGE_URL_WARNING, _collect_uploadable_blocks
 from enex2notion.import_state import ImportRemote, edit_signature, latest_edit
+from enex2notion.notion_api_wrapper import NotionAPIWrapper
 from enex2notion.notion_blocks.embeddable import NotionImageEmbedBlock
 from enex2notion.notion_blocks.text import NotionTextBlock, TextProp
 from enex2notion.notion_blocks.uploadable import NotionAudioBlock, NotionImageBlock, NotionVideoBlock
@@ -64,14 +65,13 @@ def test_nested_edits_are_detected():
 
 
 def test_read_pagination(mocker):
-    wrapper = mocker.Mock()
+    wrapper = NotionAPIWrapper("test-token")
     wrapper._rate_limit_delay = 0
-    wrapper._retry_on_rate_limit.side_effect = lambda function, **kwargs: function(**kwargs)
-    operation = mocker.Mock(side_effect=[
+    operation = mocker.patch.object(wrapper.client.blocks.children, "list", side_effect=[
         {"results": [1], "has_more": True, "next_cursor": "next"},
         {"results": [2], "has_more": False},
     ])
-    assert ImportRemote(wrapper).paginate(operation, page_size=100) == [1, 2]
+    assert ImportRemote(wrapper).children("page") == [1, 2]
     assert operation.call_args.kwargs["start_cursor"] == "next"
 
 
@@ -520,6 +520,22 @@ def test_database_properties_leave_custom_fields_alone(importer):
     assert set(plan["properties"]) == {"Name"}
 
 
+@pytest.mark.parametrize("tags,reason", [
+    ([str(index) for index in range(101)], "100 multi-select options"),
+    (["tag, with comma"], "containing a comma"),
+])
+def test_reimport_rejects_invalid_tags_before_writes(importer, tags, reason):
+    note = make_note()
+    note.tags = tags
+    schema = {"Name": {"type": "title"}, "Tags": {"type": "multi_select"}}
+    plan = importer.plan(note, "notebook", [make_snapshot()["page"]], schema)
+    assert plan["action"] == "skip"
+    assert reason in plan["reason"]
+    importer.wrapper.append_blocks.assert_not_called()
+    importer.remote.archive.assert_not_called()
+    importer.remote.update_properties.assert_not_called()
+
+
 def test_reimport_records_overlong_links_with_readable_text(importer, mocker):
     url = "https://example.com/" + "x" * 2000
     note = make_note(content=f'<div><a href="{url}">Readable label</a></div>')
@@ -546,10 +562,8 @@ def test_command_whatif_limit_is_global_and_read_only(tmp_path, mocker, capsys):
     mocker.patch("enex2notion.cli_reimport.get_notion_wrapper", return_value=wrapper)
     remote = mocker.Mock()
     mocker.patch("enex2notion.cli_reimport.ImportRemote", return_value=remote)
-    remote.search.side_effect = [
-        [{"id": "root", "object": "page"}],
-        [{"id": "notebook", "object": "page", "parent": {"page_id": "root"}}],
-    ]
+    remote.search.return_value = [{"id": "root", "object": "page"}]
+    wrapper.find_children.return_value = [{"id": "notebook", "object": "page", "parent": {"page_id": "root"}}]
     remote.notebook_pages.return_value = [make_snapshot()["page"]]
     remote.snapshot.return_value = make_snapshot()
     parse = mocker.patch("enex2notion.cli_reimport.parse_all_notes", return_value=SimpleNamespace(results=[
@@ -559,7 +573,7 @@ def test_command_whatif_limit_is_global_and_read_only(tmp_path, mocker, capsys):
     reimport_command(args)
     assert "WHATIF: 1 notes examined" in capsys.readouterr().out
     parse.assert_called_once()
-    assert wrapper.mock_calls == []
+    assert wrapper.mock_calls == [mocker.call.find_children("root", "first", "page")]
     remote.archive.assert_not_called()
     remote.update_properties.assert_not_called()
     assert not (tmp_path / "not-created").exists()
@@ -570,12 +584,10 @@ def test_reimport_continues_after_attachment_preparation_failure(tmp_path, mocke
         "--token", "test-token", "--reimport", "--mode", "PAGE",
         "--operations-dir", str(tmp_path), "notes.enex",
     ])
-    mocker.patch("enex2notion.cli_reimport.get_notion_wrapper")
+    wrapper = mocker.patch("enex2notion.cli_reimport.get_notion_wrapper").return_value
     remote = mocker.patch("enex2notion.cli_reimport.ImportRemote").return_value
-    remote.search.side_effect = [
-        [{"id": "root", "object": "page"}],
-        [{"id": "notebook", "object": "page", "parent": {"page_id": "root"}}],
-    ]
+    remote.search.return_value = [{"id": "root", "object": "page"}]
+    wrapper.find_children.return_value = [{"id": "notebook", "object": "page", "parent": {"page_id": "root"}}]
     notes = [make_note(title="Attachment failed"), make_note(title="Next note")]
     mocker.patch("enex2notion.cli_reimport.parse_all_notes", return_value=SimpleNamespace(
         results=[SimpleNamespace(note=note, failed=False) for note in notes],
@@ -625,18 +637,11 @@ def test_successful_import_records_baseline(tmp_path, mocker, errors):
     assert (tmp_path / "import-state.json").exists()
 
 
-def test_database_query_is_paginated_and_version_pinned(mocker):
+def test_reimport_uses_the_shared_database_query(mocker):
     wrapper = mocker.Mock()
-    wrapper._rate_limit_delay = 0
-    wrapper._auth_token = "test-token"
-    wrapper._retry_on_rate_limit.side_effect = lambda function, **kwargs: function(**kwargs)
-    first, second = mocker.Mock(), mocker.Mock()
-    first.json.return_value = {"results": [{"id": "first"}], "has_more": True, "next_cursor": "cursor"}
-    second.json.return_value = {"results": [{"id": "second"}], "has_more": False}
-    post = mocker.patch("enex2notion.import_state.requests.post", side_effect=[first, second])
+    wrapper.list_database_pages.return_value = [{"id": "first"}, {"id": "second"}]
     assert ImportRemote(wrapper).notebook_pages("notebook", "DB") == [{"id": "first"}, {"id": "second"}]
-    assert post.call_args.kwargs["headers"]["Notion-Version"] == "2022-06-28"
-    assert post.call_args.kwargs["json"]["start_cursor"] == "cursor"
+    wrapper.list_database_pages.assert_called_once_with("notebook")
 
 
 def test_preview_cli_does_not_open_log_file(mocker):
@@ -662,22 +667,11 @@ def test_state_directory_matches_regular_import_priority(tmp_path):
     assert state_directory(args) == tmp_path / "operations"
 
 
-def test_search_uses_database_compatible_api_version(mocker):
+def test_reimport_root_search_uses_the_shared_search(mocker):
     wrapper = mocker.Mock()
-    wrapper._rate_limit_delay = 0
-    wrapper._auth_token = "test-token"
-    wrapper._retry_on_rate_limit.side_effect = lambda function, **kwargs: function(**kwargs)
-    first, second = mocker.Mock(), mocker.Mock()
-    database = {"object": "database", "id": "db", "title": [{"plain_text": "Notebook"}]}
-    first.json.return_value = {"results": [], "has_more": True, "next_cursor": "next"}
-    second.json.return_value = {"results": [database], "has_more": False}
-    post = mocker.patch("enex2notion.import_state.requests.post", side_effect=[first, second])
-
-    assert ImportRemote(wrapper).search("Notebook") == [database]
-    assert post.call_args.args[0] == "https://api.notion.com/v1/search"
-    assert post.call_args.kwargs["headers"]["Notion-Version"] == "2022-06-28"
-    assert post.call_args.kwargs["json"]["start_cursor"] == "next"
-    wrapper.client.search.assert_not_called()
+    wrapper.search_pages.return_value = [{"id": "root", "object": "page"}]
+    assert ImportRemote(wrapper).search("Root") == [{"id": "root", "object": "page"}]
+    wrapper.search_pages.assert_called_once_with("Root", include_databases=True)
 
 
 def test_last_editor_fallback_requires_every_block(importer):

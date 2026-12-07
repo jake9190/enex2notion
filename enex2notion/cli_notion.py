@@ -1,13 +1,21 @@
 import logging
 import sys
+from uuid import UUID
 
-from notion_client import Client
 from notion_client.errors import APIResponseError
 
 from enex2notion.notion_api_wrapper import NotionAPIWrapper
 from enex2notion.utils_exceptions import BadTokenException
 
 logger = logging.getLogger(__name__)
+WORKSPACE_ROOT_NAMES = {"$WORKSPACE", "WORKSPACE", "__WORKSPACE__"}
+
+
+def root_page_id(value):
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return None
 
 
 def get_root(token, name):
@@ -54,7 +62,12 @@ def get_notion_wrapper(token):
     try:
         wrapper = NotionAPIWrapper(auth_token=token)
         # Test authentication and get bot info
-        bot_info = wrapper.client.users.me()
+        bot_info = wrapper.get_identity()
+        bot = bot_info.get("bot") or {}
+        wrapper.is_internal_connection = bot.get("owner", {}).get("type") == "workspace"
+        wrapper.max_file_upload_size = (bot.get("workspace_limits") or {}).get(
+            "max_file_upload_size_in_bytes"
+        )
         
         # Log successful validation
         bot_type = bot_info.get("type", "unknown")
@@ -88,14 +101,22 @@ def get_import_root(wrapper, title):
         Root page ID as string
     """
     # Special workspace sentinel values allow writing directly under the workspace
-    if title in {"$WORKSPACE", "WORKSPACE", "__WORKSPACE__"}:
+    if title in WORKSPACE_ROOT_NAMES:
+        wrapper.check_workspace_parent()
         logger.info("Using workspace as root (no page parent). New pages/databases will be top-level.")
         return None
-    
+    if page_id := root_page_id(title):
+        page = wrapper.get_page(page_id)
+        if any(page.get(field) for field in ("archived", "is_archived", "in_trash")):
+            raise ValueError("The selected Notion root page is archived or in trash")
+        return page["id"]
+
     logger.info(f"Searching for root page '{title}'...")
     
     # Search for existing page
     pages = wrapper.search_pages(title)
+    if len(pages) > 1:
+        raise ValueError(f"Multiple Notion pages are named {title!r}. Pass the root page ID to --root-page.")
 
     if pages:
         page_id = pages[0]["id"]
@@ -104,7 +125,9 @@ def get_import_root(wrapper, title):
         
         # Actually try to retrieve the page to verify access
         try:
-            wrapper.client.pages.retrieve(page_id=page_id)
+            page = wrapper.get_page(page_id)
+            if any(page.get(field) for field in ("archived", "is_archived", "in_trash")):
+                raise ValueError("The selected Notion root page is archived or in trash")
             logger.info("  ✓ Integration has access to root page")
             logger.info("")
             logger.info("  IMPORTANT: New databases will be created under this page.")

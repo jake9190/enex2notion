@@ -9,7 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from enex2notion.cli_notion import get_notion_wrapper
+from enex2notion.cli_notion import WORKSPACE_ROOT_NAMES, get_notion_wrapper, root_page_id
+from enex2notion.cli_upload import DoneFile
 from enex2notion.enex_parser import parse_all_notes
 from enex2notion.enex_uploader import (
     _collect_uploadable_blocks, _convert_note_blocks, _process_image_blocks, _upload_block_tree,
@@ -18,7 +19,7 @@ from enex2notion.import_state import (
     ImportRemote, ImportState, belongs_to, edit_signature, latest_edit, object_title, same_id, timestamp, write_json,
 )
 from enex2notion.note_parser.note import parse_note
-from enex2notion.notion_api_wrapper import note_to_database_properties
+from enex2notion.notion_api_wrapper import note_to_database_properties, validate_page_properties
 from enex2notion.notion_block_converter import INVALID_SOURCE_URL_WARNING, MAX_NOTION_URL_LENGTH, is_link_warning
 from enex2notion.notion_blocks.uploadable import NotionUploadableBlock
 from enex2notion.parse_warnings import clear_warnings, get_warnings
@@ -266,14 +267,20 @@ class Reimporter:
 
         return bool(self.args.allow_last_editor) and all_last_editors_match(snapshot, matches)
 
-    def plan(self, note, notebook_id, pages, schema):
+    def plan(self, note, notebook_id, pages, schema, data_source_id=None):
+        def is_notebook_page(page):
+            parent = page.get("parent", {})
+            if data_source_id and parent.get("type") == "data_source_id":
+                return same_id(parent.get("data_source_id"), data_source_id)
+            return belongs_to(page, notebook_id)
+
         record = self.state.get(notebook_id, note)
-        active = [page for page in pages if not page.get("archived") and not page.get("in_trash")]
+        active = [page for page in pages if not any(page.get(field) for field in ("archived", "is_archived", "in_trash"))]
         if record:
             candidates = [page for page in active if same_id(page["id"], record["page_id"])]
         else:
             candidates = [page for page in active if object_title(page) == note.title]
-        candidates = [page for page in candidates if belongs_to(page, notebook_id)]
+        candidates = [page for page in candidates if is_notebook_page(page)]
         if len(candidates) != 1:
             return {"action": "skip", "reason": "missing or ambiguous existing note match"}
         for backup in (self.directory / "reimport-backups").glob(f"{candidates[0]['id']}-*.json"):
@@ -283,7 +290,7 @@ class Reimporter:
             snapshot = self.remote.snapshot(candidates[0]["id"])
         except ValueError as error:
             return {"action": "skip", "reason": str(error)}
-        if not belongs_to(snapshot["page"], notebook_id):
+        if not is_notebook_page(snapshot["page"]):
             return {"action": "skip", "reason": "page moved out of the selected notebook"}
         initial_window_fallback = (
             self.args.skip_changed_since_import
@@ -356,6 +363,10 @@ class Reimporter:
         if note.url and len(note.url) > MAX_NOTION_URL_LENGTH and "URL" in properties:
             properties.pop("URL")
             link_failures.append(INVALID_SOURCE_URL_WARNING)
+        try:
+            validate_page_properties(properties)
+        except ValueError as error:
+            return {"action": "skip", "reason": str(error)}
         if link_failures and "Partial Import" in properties:
             properties["Partial Import"] = {"checkbox": True}
         original_payload = old_payload(snapshot["blocks"])
@@ -523,12 +534,6 @@ class Reimporter:
             for field in ("properties", "icon", "cover", "parent"):
                 if canonical(current["page"].get(field)) != canonical(snapshot["page"].get(field)):
                     raise RuntimeError("Page metadata changed during upload; old blocks were not archived")
-            for block in snapshot["blocks"]:
-                if block["id"] in retained_ids:
-                    continue
-                self.remote.archive(block["id"])
-                journal["archived_ids"].append(block["id"])
-                write_json(journal_path, journal)
             properties = dict(plan["properties"])
             partial_import = snapshot["page"].get("properties", {}).get("Partial Import", {})
             if failures and "checkbox" in partial_import:
@@ -537,6 +542,12 @@ class Reimporter:
                     properties["Partial Import"] = {"checkbox": True}
             if properties:
                 self.remote.update_properties(page_id, properties)
+            for block in snapshot["blocks"]:
+                if block["id"] in retained_ids:
+                    continue
+                self.remote.archive(block["id"])
+                journal["archived_ids"].append(block["id"])
+                write_json(journal_path, journal)
             self.state.record(plan["notebook_id"], plan["note"], self.remote.snapshot(page_id), failures=failures)
             journal["status"] = "complete"
             write_json(journal_path, journal)
@@ -565,8 +576,14 @@ def reimport_command(args):
     directory = state_directory(args)
     wrapper = get_notion_wrapper(args.token)
     importer = Reimporter(wrapper, args, directory)
-    if args.root_page in {"$WORKSPACE", "WORKSPACE", "__WORKSPACE__"}:
+    progress = DoneFile(args.done_file) if args.done_file else None
+    if args.root_page in WORKSPACE_ROOT_NAMES:
         root_id = None
+    elif selected_root := root_page_id(args.root_page):
+        root = importer.remote.page(selected_root)
+        if any(root.get(field) for field in ("archived", "is_archived", "in_trash")):
+            raise ValueError("The selected Notion root page is archived or in trash")
+        root_id = root["id"]
     else:
         roots = [item for item in importer.remote.search(args.root_page) if item.get("object") == "page"]
         if len(roots) != 1:
@@ -588,13 +605,13 @@ def reimport_command(args):
         titles = Counter(note.title for note in notes)
         expected_type = "database" if args.mode == "DB" else "page"
         if args.notebook_id:
-            selected = wrapper.get_database(args.notebook_id) if args.mode == "DB" else importer.remote.page(args.notebook_id)
+            selected = wrapper.get_database_container(args.notebook_id) if args.mode == "DB" else importer.remote.page(args.notebook_id)
             candidates = [selected]
         else:
-            candidates = importer.remote.search(path.stem)
+            candidates = wrapper.find_children(root_id, path.stem, expected_type)
         notebooks = [item for item in candidates
                      if item.get("object") == expected_type and belongs_to(item, root_id)
-                     and not item.get("archived") and not item.get("in_trash")]
+                     and not any(item.get(field) for field in ("archived", "is_archived", "in_trash"))]
         notebook_failure = (
             f"notebook lookup for '{path.stem}' (--mode {args.mode}, root {root_id}): "
             f"{len(notebooks)} matching notebooks; "
@@ -607,12 +624,15 @@ def reimport_command(args):
                     f"  Candidate: {candidate.get('id')} type={candidate.get('object')} "
                     f"title={object_title(candidate)!r} parent={candidate.get('parent')}"
                 )
-        pages, schema = [], None
+        pages, schema, data_source_id = [], None, None
         if len(notebooks) == 1:
             notebook_id = notebooks[0]["id"]
-            pages = importer.remote.notebook_pages(notebook_id, args.mode)
             if args.mode == "DB":
-                schema = wrapper.get_database(notebook_id)["properties"]
+                saved_source = progress.data_sources.get(notebook_id) if progress else None
+                database = wrapper.get_database(notebook_id, data_source_id=saved_source)
+                schema = database["properties"]
+                data_source_id = database.get("data_source_id")
+            pages = importer.remote.notebook_pages(notebook_id, args.mode)
         for result in stats.results:
             if args.whatif and visited >= args.whatif:
                 break
@@ -625,7 +645,7 @@ def reimport_command(args):
             elif titles[note.title] > 1:
                 plan = {"action": "skip", "reason": "duplicate source title; cannot safely match"}
             else:
-                plan = importer.plan(note, notebook_id, pages, schema)
+                plan = importer.plan(note, notebook_id, pages, schema, data_source_id)
             importer.display(note.title if note else "Unparseable note", plan)
             if plan["action"] == "replace" and not args.whatif:
                 try:

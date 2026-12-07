@@ -75,7 +75,7 @@ def validate_target_page(wrapper, page_id: str, validation_cache: dict[str, bool
         return validation_cache[page_id]
     
     try:
-        page = wrapper.client.pages.retrieve(page_id=page_id)
+        page = wrapper.get_page(page_id)
         is_valid = not (page.get("archived", False) or page.get("in_trash", False))
         
         # Cache result

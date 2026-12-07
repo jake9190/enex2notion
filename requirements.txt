@@ -7,5 +7,5 @@ tinycss2>=1.2.1
 tqdm>=4.66.1
 lxml>=4.9.3
 
-# Official Notion API client
-notion-client>=2.7.0
+# Python client for the Notion API
+notion-client>=3.1.0,<4

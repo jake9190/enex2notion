@@ -74,7 +74,7 @@ class ExceptionTracker:
             logger.info(f"Using Exceptions page from cache: {cached_id}")
             # Verify the page exists and isn't archived
             try:
-                page = self.wrapper.client.pages.retrieve(page_id=cached_id)
+                page = self.wrapper.get_page(cached_id)
                 if page.get("archived") or page.get("in_trash"):
                     logger.warning(f"Cached Exceptions page is archived/trashed, will create new one")
                     self._cache.set_exceptions_page_id("")  # Clear invalid cache
@@ -352,7 +352,7 @@ class ExceptionTracker:
         """
         # Verify the page exists and isn't trashed
         try:
-            page = self.wrapper.client.pages.retrieve(page_id=page_id)
+            page = self.wrapper.get_page(page_id)
             if page.get("archived") or page.get("in_trash"):
                 logger.debug(f"Skipping exception database entry for trashed/archived page: {note_title}")
                 return
@@ -483,7 +483,7 @@ class ExceptionTracker:
         """
         # Verify the page exists and isn't trashed
         try:
-            page = self.wrapper.client.pages.retrieve(page_id=page_id)
+            page = self.wrapper.get_page(page_id)
             if page.get("archived") or page.get("in_trash"):
                 logger.debug(f"Skipping exception tracking for trashed/archived page: {note_title}")
                 return

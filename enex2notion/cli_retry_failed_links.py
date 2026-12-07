@@ -354,14 +354,14 @@ def _extract_title_from_page(page_obj: dict[str, Any], fallback: str) -> str:
 def _get_import_source(wrapper: NotionAPIWrapper, page_id: str, id_to_title: dict[str, str]) -> str:
     """Get the import source (parent page/database) for a page."""
     try:
-        page_obj = wrapper.client.pages.retrieve(page_id=page_id)
+        page_obj = wrapper.get_page(page_id)
         parent = page_obj.get("parent", {})
         parent_type = parent.get("type")
         if parent_type == "page_id":
             parent_id = parent.get("page_id")
             return id_to_title.get(parent_id, "Unknown Page")
-        elif parent_type == "database_id":
-            parent_id = parent.get("database_id")
+        elif parent_type in {"database_id", "data_source_id"}:
+            parent_id = wrapper.get_parent_database_id(parent)
             return id_to_title.get(parent_id, "Unknown Database")
         elif parent_type == "workspace":
             return "Workspace Root"

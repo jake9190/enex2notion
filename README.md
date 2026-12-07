@@ -344,7 +344,7 @@ options:
   --token TOKEN              Notion Integration token (create at https://www.notion.com/my-integrations). Can also use --use-env to read from NOTION_TOKEN environment variable.
                              Example: export NOTION_TOKEN="secret_your_token_here" [NEEDED FOR UPLOAD]
   --use-env                  use NOTION_TOKEN environment variable for authentication instead of --token argument
-  --root-page NAME           root page name for the imported notebooks, it will be created if it does not exist (default: "Evernote ENEX Import")
+  --root-page TITLE_OR_ID    existing shared Notion root page title or ID (default: "Evernote ENEX Import")
   --mode {DB,PAGE}           upload each ENEX as database (DB) or page with children (PAGE) (default: DB)
   --add-meta                 include metadata (created, tags, etc) in notes, makes sense only with PAGE mode
   --skip-existing            skip pages with matching title and ENEX updated date
@@ -373,24 +373,15 @@ The upload requires a Notion Integration token. To set one up:
 
 1. Go to https://www.notion.com/my-integrations
 2. Click "+ New integration"
-3. Give it a name (e.g., "enex2notion") and submit
-4. Copy the Integration token (starts with `secret_`)
+3. Name the connection and enable Read, Insert, and Update content
+4. Copy the internal connection token from its configuration
 5. Create a page in Notion to import into
 6. Share that page with your Integration (via "..." menu → "Add connections")
 
 **Using Environment Variable (Recommended)**:
 
 ```bash
-# For current session
-export NOTION_TOKEN="secret_your_integration_token_here"
-
-# To persist across sessions, add to shell profile:
-# For bash: add to ~/.bashrc or ~/.bash_profile
-# For zsh: add to ~/.zshrc
-echo 'export NOTION_TOKEN="secret_your_integration_token_here"' >> ~/.zshrc
-source ~/.zshrc
-
-# Use with --use-env flag
+# Load the token into NOTION_TOKEN from your secret manager or environment.
 python -m enex2notion notebook.enex --use-env
 ```
 
@@ -406,7 +397,9 @@ python -m enex2notion notebook.enex --token secret_your_token_here
 
 The upload will take some time since each note is uploaded block-by-block, so you'll probably need some way of resuming it. `--done-file` is precisely for that. All uploaded note hashes will be stored there, so the next time you start, the upload will continue from where you left off.
 
-All uploaded notebooks will appear under the automatically created `Evernote ENEX Import` page. You can change that name with the `--root-page` option. The program will mark unfinished notes with `[UNFINISHED UPLOAD]` text in the title. After successful upload, the mark will be removed.
+Create and share the `Evernote ENEX Import` page before running an import with an internal connection. You can select another shared page by passing its title or UUID to `--root-page`. Use the UUID when more than one page has the same title. Workspace-level creation requires a personal access token or a public connection that can create content without a page parent.
+
+Database mode uses the Notion `2026-12-01` API and keeps existing notebook database IDs. A `--done-file` records the selected data source for future runs. For a notebook database with multiple data sources and no saved selection, enex2notion uses the source whose name uniquely matches the database title.
 
 ### Summary Reports & Partial Imports
 
@@ -627,7 +620,7 @@ $ enex2notion --resolve-links --token secret_your_token_here
 ```
 --token TOKEN          Notion Integration token [REQUIRED]
 --use-env              Use NOTION_TOKEN environment variable
---root-page NAME       Root page to scan (default: "Evernote ENEX Import")
+--root-page TITLE_OR_ID  Root page to scan (default: "Evernote ENEX Import")
 --page NAME            Analyze only a specific page by name
 --page-list FILE       Path to page list cache file (JSON)
 --match-mode MODE      Matching strategy: exact, case-insensitive, fuzzy

@@ -25,16 +25,11 @@ def get_notebook_page(wrapper, root_page_id, title):
 
 def _get_notebook_page(wrapper, root_page_id, title):
     """Internal: Get or create notebook page."""
-    # Search for existing page
-    pages = wrapper.search_pages(title)
-    
-    # Filter out archived/deleted items
-    active_pages = [p for p in pages if not p.get("archived", False) and not p.get("in_trash", False)]
-
-    for page in active_pages:
-        if page.get("parent", {}).get("page_id") == root_page_id:
-            logger.info(f"Found existing notebook page: {title}")
-            return page["id"]
+    pages = wrapper.find_children(root_page_id, title, "page")
+    if len(pages) > 1:
+        raise ValueError(f"Multiple pages named {title!r} exist under the import root")
+    if pages:
+        return pages[0]["id"]
 
     # Create new page
     logger.info(f"Creating new notebook page: {title}")
@@ -61,74 +56,16 @@ def get_notebook_database(wrapper, root_page_id, title):
 
 def _get_notebook_database(wrapper, root_page_id, title):
     """Internal: Get or create notebook database."""
-    # Search for existing database
-    # Note: Official API doesn't have direct database search by title
-    # We'll search pages and filter for databases
-    logger.debug(f"Searching for existing database '{title}'...")
-    pages = wrapper.search_pages(title, include_databases=True)
-    logger.debug(f"  Search returned {len(pages)} results")
-    
-    # Filter out archived/deleted items
-    active_items = [p for p in pages if not p.get("archived", False) and not p.get("in_trash", False)]
-    archived_count = len(pages) - len(active_items)
-    if archived_count > 0:
-        logger.debug(f"  Filtered out {archived_count} archived/deleted item(s)")
-    logger.debug(f"  {len(active_items)} active item(s) to check")
+    databases = wrapper.find_children(root_page_id, title, "database")
+    if len(databases) > 1:
+        raise ValueError(f"Multiple databases named {title!r} exist under the import root")
+    if databases:
+        database_id = databases[0]["id"]
+        database = wrapper.get_database(database_id)
+        logger.info(f"Using existing notebook database: {title}")
+        return database_id, database["properties"]
 
-    for page in active_items:
-        logger.debug(f"  Checking: object={page.get('object')}, title={page.get('title', [{}])[0].get('plain_text') if page.get('title') else 'N/A'}")
-        if page.get("object") == "database" and page.get("parent", {}).get("page_id") == root_page_id:
-            database_id = page["id"]
-            logger.info(f"Found existing notebook database: {title}")
-            logger.info(f"  Database ID: {database_id}")
-            logger.info("  Fetching database schema to adapt properties...")
-            
-            # Fetch the actual database schema
-            database = wrapper.get_database(database_id)
-            schema = database.get("properties", {})
-            
-            logger.info(f"  ✓ Retrieved schema with {len(schema)} properties")
-            logger.info(f"  Properties: {list(schema.keys())}")
-            return database_id, schema
-
-    # Create new database
-    logger.info(f"Creating new notebook database: {title}")
     schema = create_notebook_database_schema()
-    
-    try:
-        database = wrapper.create_database(parent_id=root_page_id, title=title, properties_schema=schema)
-        database_id = database["id"]
-        logger.info(f"  ✓ Created database with {len(schema)} properties")
-        logger.info(f"  Database ID: {database_id}")
-        logger.info("")
-        logger.info("  NOTE: New databases should inherit Integration access from parent.")
-        logger.info("        If upload fails with 404, manually share the database:")
-        logger.info("        1. Open the database in Notion")
-        logger.info("        2. Click '...' → 'Add connections'  ")
-        logger.info("        3. Select your Integration")
-        logger.info("")
-        
-        # Longer delay to ensure database is fully propagated
-        import time
-        logger.info("  Waiting 3 seconds for Notion to propagate permissions...")
-        time.sleep(3)
-        
-        return database_id, schema
-    except Exception as e:
-        error_msg = str(e).lower()
-        if "object not found" in error_msg or "could not find" in error_msg:
-            logger.error("")
-            logger.error("✗ PERMISSION ERROR: Integration cannot access the root page")
-            logger.error("")
-            logger.error("SOLUTION: Share the root page with your Integration")
-            logger.error("  1. Open the root page in Notion")
-            logger.error("  2. Click '...' menu → 'Add connections'")
-            logger.error("  3. Select your Integration")
-            logger.error("  4. Make sure the connection is active")
-            logger.error("")
-        elif "validation" in error_msg:
-            logger.error("")
-            logger.error("✗ API REQUEST ERROR: Invalid database creation request")
-            logger.error(f"  Details: {e}")
-            logger.error("")
-        raise
+    database = wrapper.create_database(parent_id=root_page_id, title=title, properties_schema=schema)
+    logger.info(f"Created notebook database: {title}")
+    return database["id"], schema

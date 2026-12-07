@@ -135,11 +135,10 @@ def parse_args(argv):
         "--root-page": {
             "default": "Evernote ENEX Import",
             "help": (
-                "root page name for the imported notebooks,"
-                " it will be created if it does not exist"
+                "shared Notion root page title or ID for the imported notebooks"
                 ' (default: "Evernote ENEX Import")'
             ),
-            "metavar": "NAME",
+            "metavar": "TITLE_OR_ID",
         },
         "--mode": {
             "choices": ["DB", "PAGE"],

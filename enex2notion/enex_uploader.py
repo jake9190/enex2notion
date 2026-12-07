@@ -49,31 +49,11 @@ def upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_da
     """
     try:
         return _upload_note(wrapper, root_id, note, note_blocks, errors, is_database, database_schema, rejected_tracker, notebook_name, unsupported_dir)
-    except Exception as e:
-        error_msg = str(e).lower()
-        if "is not a property that exists" in error_msg:
-            logger.error("")
-            logger.error("✗ DATABASE SCHEMA MISMATCH")
-            logger.error("  The database exists but has the wrong properties.")
-            logger.error("")
-            logger.error("SOLUTION: Delete the existing database and retry")
-            logger.error("  1. Open Notion")
-            logger.error("  2. Find and delete the database under 'Evernote ENEX Import'")
-            logger.error("  3. Run this command again")
-            logger.error("")
-        elif "could not find" in error_msg or "make sure the relevant" in error_msg:
-            logger.error("")
-            logger.error("✗ DATABASE ACCESS ERROR")
-            logger.error("  The database was created but the Integration doesn't have access.")
-            logger.error("")
-            logger.error("SOLUTION: The database should inherit permissions from the root page.")
-            logger.error("  If this persists:")
-            logger.error("  1. Open the database in Notion")
-            logger.error("  2. Click '...' → 'Add connections'")
-            logger.error("  3. Select your Integration")
-            logger.error("  4. Or delete the database and let it be recreated")
-            logger.error("")
-        raise NoteUploadFailException from e
+    except Exception as error:
+        if isinstance(error, APIResponseError) and error.status == 404:
+            logger.error("Verify the Notion connection can access the selected import destination")
+        raise NoteUploadFailException(str(error)) from error
+
 
 
 def _collect_uploadable_blocks(blocks, uploadable_list):
@@ -282,7 +262,7 @@ def _upload_block_tree(wrapper, parent_id, api_blocks, uploaded_roots=None, afte
     uploaded_blocks = []
     envelope = {"children": []}
     if after is not None:
-        envelope["after"] = max((after, "0" * 36), key=len)
+        envelope["position"] = {"type": "after_block", "after_block": {"id": max((after, "0" * 36), key=len)}}
     overhead = _json_size(envelope)
 
     def upload(payload, children, anchor):
@@ -421,7 +401,7 @@ def _upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_d
             logger.debug("  Updating page to mark as partial import")
             try:
                 properties = note_to_database_properties(property_note, database_schema, partial_import=True)
-                wrapper.client.pages.update(page_id=page_id, properties=properties)
+                wrapper.update_page_properties(page_id, properties)
             except Exception as e:
                 logger.warning(f"Failed to update partial import flag: {e}")
         
@@ -465,7 +445,7 @@ def _upload_note(wrapper, root_id, note: EvernoteNote, note_blocks, errors, is_d
         if is_database and not has_errors:
             try:
                 properties = note_to_database_properties(property_note, database_schema, partial_import=True)
-                wrapper.client.pages.update(page_id=page_id, properties=properties)
+                wrapper.update_page_properties(page_id, properties)
                 logger.debug("  Marked page as partial import due to block upload warnings")
             except Exception as update_err:
                 logger.warning(f"Failed to update partial import flag: {update_err}")
