@@ -9,6 +9,10 @@ from typing import Optional
 # Thread-local storage for warnings during parsing
 _warnings_context = threading.local()
 
+RICH_LINK_WITHOUT_URL = "Rich link missing URL; preserved its available content"
+MALFORMED_MEDIA = "Malformed media in Evernote export; inserted a placeholder"
+RECOVERABLE_PARSE_WARNINGS = frozenset({RICH_LINK_WITHOUT_URL, MALFORMED_MEDIA})
+
 
 def init_warnings():
     """Initialize warnings collection for current thread."""

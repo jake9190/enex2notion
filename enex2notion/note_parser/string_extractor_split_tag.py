@@ -1,59 +1,39 @@
 import copy
 
-from bs4 import NavigableString, PageElement, Tag
+from bs4 import NavigableString, Tag
 
-STANDALONES = ("h1", "h2", "h3", "div")
+LINE_TAGS = ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6")
 
 
 def split_tag(tag: Tag) -> list[Tag]:
-    """
-    Element is either a single div itself or a collection of div or h1-3 "lines"
-    it can also contain random inline strings, so we group them in separate lines
-    """
+    """Split block-level lines without losing inline spaces or wrapper styles."""
+    if not tag.find(LINE_TAGS):
+        return [tag]
 
-    if tag.find_all(STANDALONES):
-        return _split_line(copy.copy(tag))
-
-    return [tag]
-
-
-def _split_line(element: Tag) -> list[Tag]:
-    blocks = []
-    group = []
-
-    for sub in element.children:
-        if _is_inline(sub):
-            # skip mid-tag whitespaces
-            if not _is_whitespace(sub):
-                group.append(sub)
-
+    lines = []
+    inline = []
+    for child in tag.children:
+        if isinstance(child, Tag) and (child.name in LINE_TAGS or child.find(LINE_TAGS)):
+            if _has_content(inline):
+                lines.append(_wrap_line(tag, inline))
+            inline = []
+            lines.extend(_wrap_line(tag, [line]) for line in split_tag(child))
         else:
-            if group:
-                blocks.append(_make_block(group))
-                group = []
+            inline.append(child)
 
-            blocks.append(sub)
-
-    if group:
-        blocks.append(_make_block(group))
-
-    return blocks
+    if _has_content(inline):
+        lines.append(_wrap_line(tag, inline))
+    return lines
 
 
-def _is_whitespace(element: PageElement) -> bool:
-    return isinstance(element, NavigableString) and not element.text.strip()
+def _has_content(elements):
+    return any(
+        not isinstance(element, NavigableString) or element.strip(" \t\r\n\f")
+        for element in elements
+    )
 
 
-def _is_inline(element: Tag | PageElement) -> bool:
-    return not isinstance(element, Tag) or element.name not in STANDALONES
-
-
-def _make_block(elements: list[Tag | PageElement]) -> Tag:
-    """Make a single block from a list of elements"""
-
-    block = Tag(name="div")
-
-    for element in elements:
-        block.append(copy.copy(element))
-
-    return block
+def _wrap_line(wrapper, elements):
+    line = Tag(name=wrapper.name, attrs=copy.copy(wrapper.attrs))
+    line.extend(copy.copy(element) for element in elements)
+    return line

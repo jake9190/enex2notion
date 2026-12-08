@@ -245,9 +245,13 @@ def _upload_block_tree(wrapper, parent_id, api_blocks, uploaded_roots=None, afte
                 return first + append(payload[midpoint:], next_anchor)
             errors.append(INVALID_IMAGE_URL_WARNING)
             logger.warning("%s Parent block: %s", INVALID_IMAGE_URL_WARNING, parent_id)
+            caption = payload[0]["image"].get("caption", [])
+            warning_text = INVALID_IMAGE_URL_WARNING + ("\n" if caption else "")
+            warning = {"type": "text", "text": {"content": warning_text}}
+            rich_text = [warning, *caption] if len(caption) < 100 else caption
             result = wrapper.append_blocks(block_id=parent_id, children=[{
                 "type": "paragraph",
-                "paragraph": {"rich_text": [{"type": "text", "text": {"content": INVALID_IMAGE_URL_WARNING}}]},
+                "paragraph": {"rich_text": rich_text},
             }], **options)
         if uploaded_roots is not None:
             uploaded_roots.extend(result)

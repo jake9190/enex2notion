@@ -3,12 +3,12 @@ import logging
 from bs4 import Tag
 from tinycss2 import parse_declaration_list, serialize
 
-from enex2notion.note_parser.string_extractor import extract_string
+from enex2notion.note_parser.string_extractor import extract_string, preserves_whitespace
 from enex2notion.notion_blocks.container import NotionCodeBlock, NotionCalloutBlock
 from enex2notion.notion_blocks.list import NotionTodoBlock
 from enex2notion.notion_blocks.minor import NotionBookmarkBlock
 from enex2notion.notion_blocks.text import NotionTextBlock, TextProp
-from enex2notion.parse_warnings import add_warning
+from enex2notion.parse_warnings import RICH_LINK_WITHOUT_URL, add_warning
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +47,23 @@ def parse_text(element: Tag):
         is_checked = todo.get("checked") == "true"
         return NotionTodoBlock(text_prop=element_text, checked=is_checked)
 
-    return NotionTextBlock(text_prop=element_text)
+    block = NotionTextBlock(text_prop=element_text)
+    if preserves_whitespace(element):
+        block.attrs["preserve_whitespace"] = True
+    return block
 
 
 def parse_richlink(element: Tag):
     url = _style_value(element, "en-href")
     if not url:
-        add_warning("Rich link missing URL; preserved its available content")
+        add_warning(RICH_LINK_WITHOUT_URL)
         return _parse_container(element)
 
-    return NotionBookmarkBlock(url=url)
+    bookmark = NotionBookmarkBlock(url=url)
+    caption = extract_string(element).text.strip()
+    if caption and caption != url:
+        bookmark.attrs["caption"] = caption
+    return bookmark
 
 
 def _style_value(element: Tag, name: str):

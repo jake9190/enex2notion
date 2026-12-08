@@ -18,21 +18,11 @@ from enex2notion.link_resolver import validate_target_page, _convert_text_with_a
 class MockWrapper:
     """Mock wrapper for testing."""
     
-    class MockClient:
-        class MockPages:
-            def __init__(self, test_pages):
-                self.test_pages = test_pages
-            
-            def retrieve(self, page_id):
-                if page_id not in self.test_pages:
-                    raise Exception(f"Page {page_id} not found")
-                return self.test_pages[page_id]
-        
-        def __init__(self, test_pages):
-            self.pages = self.MockPages(test_pages)
-    
     def __init__(self, test_pages):
-        self.client = self.MockClient(test_pages)
+        self.test_pages = test_pages
+
+    def get_page(self, page_id):
+        return self.test_pages[page_id]
 
 
 def test_link_validation():
@@ -168,10 +158,9 @@ def test_oversized_text_splitting():
     
     print(f"✓ All text elements ≤2000 chars (split into {len(result)} elements)")
     
-    # Verify total content length preserved
-    total_chars = sum(len(elem.get("text", {}).get("content", "")) for elem in result if elem.get("type") == "text")
-    # Space is already included in the f-string
-    assert total_chars == len(long_text), f"Content length mismatch: {total_chars} != {len(long_text)}"
+    # Keep the exact whitespace following the mention.
+    converted_text = "".join(elem["text"]["content"] for elem in result if elem["type"] == "text")
+    assert converted_text == " " + long_text
     print("✓ Content length preserved")
     
     print("✓ Oversized text splitting working!\n")

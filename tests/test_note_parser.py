@@ -371,7 +371,7 @@ def test_embedded_inline_svg_no_size(parse_html, smallest_svg):
     )
 
 
-def test_embedded_inline_bad(parse_html, smallest_svg, caplog):
+def test_embedded_inline_bad(parse_html):
     test_note = parse_html(
         f"<img "
         'src="data:image/svg+xml;utf8,'
@@ -379,11 +379,9 @@ def test_embedded_inline_bad(parse_html, smallest_svg, caplog):
         '</svg/>" />'
     )
 
-    with caplog.at_level(logging.WARNING, logger="enex2notion"):
-        result_block = parse_note_blocks(test_note)
-
-    assert result_block == []
-    assert "Failed to parse image" in caplog.text
+    assert parse_note_blocks(test_note) == [
+        NotionTextBlock(text_prop=TextProp("[Image or attachment unavailable]"))
+    ]
 
 
 def test_embedded_inline_img_url(parse_html):
@@ -405,9 +403,9 @@ def test_embedded_link(parse_html):
         "</div>"
     )
 
-    assert parse_note_blocks(test_note) == [
-        NotionBookmarkBlock(url="https://google.com")
-    ]
+    expected = NotionBookmarkBlock(url="https://google.com")
+    expected.attrs["caption"] = "file.ext"
+    assert parse_note_blocks(test_note) == [expected]
 
 
 def test_code_block(parse_html):

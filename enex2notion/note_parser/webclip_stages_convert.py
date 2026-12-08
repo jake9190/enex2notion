@@ -36,8 +36,3 @@ def convert_textless_links(root: Tag):
                 w.extract()
 
             e.append(e["href"])
-
-
-def convert_newlines(root: Tag):
-    for e in root.find_all("br"):
-        e.replace_with("\n")

@@ -1,4 +1,8 @@
+import copy
+
 from bs4 import NavigableString, Tag
+
+from enex2notion.note_parser.string_extractor import preserves_whitespace
 
 BLOCK_TAGS = (
     "div",
@@ -17,26 +21,58 @@ BLOCK_TAGS = (
 
 
 def extract_nested_blocks(root: Tag):
-    """Extract all block types to the document root
-    new Evernote does something similar, while old one allowed to nest them
-    """
-
-    for child in root.children:
-        # may be strings inside root (hopefully only empty linebreaks)
-        # also skip special blocks, like weblicp with images
-        if not isinstance(child, Tag) or _is_div_special_block(child):
+    """Promote embedded blocks without moving them past neighboring text."""
+    for child in list(root.children):
+        if not isinstance(child, Tag) or _is_nested_block(child):
             continue
+        parts = split_around_nested_blocks(child)
+        if any(is_block for is_block, _ in parts):
+            child.replace_with(*(part for _, part in parts))
 
-        # tables, pictures (or files), encrypted blocks
-        if child.name in {"ol", "ul"}:
-            subblocks = child.find_all(["table", "en-crypt"])
-        else:
-            subblocks = child.find_all(["img", "en-media", "table", "en-crypt"])
+    # Table cells only accept text. Keep their media as following sibling blocks.
+    for table in root.find_all("table", recursive=False):
+        table.insert_after(*extract_table_blocks(table))
 
-        # special evernote blocks
-        subblocks += filter(_is_div_special_block, child.find_all("div"))
 
-        child.insert_after(*subblocks)
+def extract_table_blocks(table: Tag):
+    return [block.extract() for block in table.find_all(["img", "en-media", "table", "en-crypt"])]
+
+
+def split_around_nested_blocks(element: Tag):
+    """Return wrapped text fragments and standalone blocks in source order."""
+    if not element.find(_is_nested_block):
+        return [(False, element)]
+
+    parts = []
+    inline = []
+    for child in element.children:
+        if not isinstance(child, Tag):
+            inline.append(child)
+            continue
+        children = [(True, child)] if _is_nested_block(child) else split_around_nested_blocks(child)
+        for is_block, part in children:
+            if not is_block:
+                inline.append(part)
+                continue
+            if _has_inline_content(inline):
+                parts.append((False, _wrap_fragment(element, inline)))
+            inline = []
+            parts.append((True, part))
+    if _has_inline_content(inline):
+        parts.append((False, _wrap_fragment(element, inline)))
+    return parts
+
+
+def _wrap_fragment(element: Tag, children):
+    fragment = Tag(name=element.name, attrs=copy.copy(element.attrs))
+    fragment.extend(copy.copy(child) for child in children)
+    return fragment
+
+
+def _is_nested_block(element: Tag):
+    return element.name in {"ol", "ul", "img", "en-media", "table", "en-crypt", "hr"} or (
+        element.name == "div" and _is_div_special_block(element)
+    )
 
 
 def flatten_root(root: Tag):
@@ -56,7 +92,9 @@ def flatten_root(root: Tag):
         divs_with_blocks = [
             d
             for d in root.find_all("div", recursive=False)
-            if _is_element_has_direct_blocks(d) and not _is_div_special_block(d)
+            if _is_element_has_direct_blocks(d)
+            and not _is_div_special_block(d)
+            and not preserves_whitespace(d)
         ]
 
         if not divs_with_blocks:

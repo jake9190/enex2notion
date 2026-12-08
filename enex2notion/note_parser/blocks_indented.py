@@ -37,11 +37,8 @@ def is_indentation_inconsistent(paragraphs: list[Tag]):
     for cur_paragraph in paragraphs:
         cur_level = parse_indent_level(cur_paragraph)
 
-        if cur_level > indent_level:
-            difference = cur_level - indent_level
-
-            if difference != EVERNOTE_INDENT_MARGIN:
-                return True
+        if cur_level % EVERNOTE_INDENT_MARGIN or cur_level - indent_level > EVERNOTE_INDENT_MARGIN:
+            return True
 
         indent_level = cur_level
 

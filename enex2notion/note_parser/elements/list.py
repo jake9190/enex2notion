@@ -2,7 +2,7 @@ import logging
 
 from bs4 import NavigableString, PageElement, Tag
 
-from enex2notion.note_parser.elements.media import parse_img, parse_media
+from enex2notion.note_parser.blocks_helpers import extract_table_blocks, split_around_nested_blocks
 from enex2notion.note_parser.string_extractor import extract_string
 from enex2notion.notion_blocks.base import NotionBaseBlock
 from enex2notion.notion_blocks.list import (
@@ -21,21 +21,26 @@ class ListNodes(object):
         self.is_ul = is_ul
 
     def add_li(self, subelement: Tag) -> None:
-        # Extract nested lists BEFORE parsing text (so text doesn't include nested content)
-        nested_lists = _extract_nested_lists(subelement)
-        
-        # Extract embedded media
-        embedded_media = _extract_media(subelement)
+        from enex2notion.note_parser.blocks import _parse_block
 
-        # Parse the list item (now without nested lists in the text)
-        li_item = _parse_list_item(subelement, self.is_ul)
+        parts = split_around_nested_blocks(subelement)
+        first_is_block, first = parts[0]
+        label = TextProp("") if first_is_block else extract_string(first)
+        li_item = _parse_list_item(subelement, self.is_ul, label)
 
-        # Add children: media first, then nested lists
-        if embedded_media:
-            li_item.children.extend(embedded_media)
-        if nested_lists:
-            li_item.children.extend(nested_lists)
-
+        for is_block, part in parts[0 if first_is_block else 1:]:
+            if is_block:
+                table_blocks = extract_table_blocks(part) if part.name == "table" else []
+                for element in [part, *table_blocks]:
+                    block = _parse_block(element)
+                    if isinstance(block, list):
+                        li_item.children.extend(block)
+                    elif block is not None:
+                        li_item.children.append(block)
+            else:
+                text = extract_string(part)
+                if text.text:
+                    li_item.children.append(NotionTextBlock(text_prop=text))
         self.nodes.append(li_item)
 
     def add_ul_ol(self, subelement: Tag) -> None:
@@ -57,12 +62,15 @@ def parse_list(element: Tag) -> list[NotionBaseBlock]:
     is_ul = element.name == "ul"
 
     list_nodes = ListNodes(is_ul)
+    ordered_items = []
 
     for subelement in element.children:
         name = subelement.name if isinstance(subelement, Tag) else None
 
         if name == "li":
             list_nodes.add_li(subelement)
+            if not is_ul:
+                ordered_items.append((len(list_nodes.nodes) - 1, subelement))
 
         elif name in {"ul", "ol"}:
             list_nodes.add_ul_ol(subelement)
@@ -70,45 +78,41 @@ def parse_list(element: Tag) -> list[NotionBaseBlock]:
         else:
             list_nodes.add_odd_one(subelement)
 
+    if ordered_items:
+        _apply_ordered_list_numbers(element, list_nodes.nodes, ordered_items)
     return list_nodes.nodes
 
 
-def _extract_nested_lists(element: Tag):
-    """Extract and parse nested ul/ol lists from a list item.
-    
-    This removes nested lists from the element and returns them as parsed blocks.
-    Must be called BEFORE extracting text to avoid duplicate content.
-    """
-    nested_blocks = []
-    nested_lists = [
-        nested_list
-        for nested_list in element.find_all(["ul", "ol"])
-        if nested_list.find_parent(["li", "ul", "ol"]) is element
-    ]
-    for nested_list in nested_lists:
-        # Parse the nested list
-        nested_blocks.extend(parse_list(nested_list))
-        # Remove it from the element so it doesn't appear in text extraction
-        wrapper = nested_list.parent
-        nested_list.extract()
-        while wrapper is not element and all(
-            isinstance(child, NavigableString) and not child.strip(" \t\r\n\f")
-            for child in wrapper.contents
-        ):
-            parent = wrapper.parent
-            wrapper.extract()
-            wrapper = parent
-    return nested_blocks
+def _apply_ordered_list_numbers(element, nodes, items):
+    descending = element.has_attr("reversed")
+    number = _list_number(element.get("start"), len(items) if descending else 1)
+    numbers = []
+    for _, item in items:
+        number = _list_number(item.get("value"), number)
+        numbers.append(number)
+        number += -1 if descending else 1
+
+    start = numbers[0]
+    if 1 <= start <= 2**31 - 1 and numbers == list(range(start, start + len(items))):
+        if start != 1:
+            nodes[items[0][0]].attrs["list_start_index"] = start
+        return
+
+    # Notion only accepts a starting number on the first item of a list.
+    for (index, _), number in zip(items, numbers):
+        source = nodes[index]
+        prefix = f"{number}. "
+        text = source.text_prop
+        paragraph = NotionTextBlock(text_prop=TextProp(prefix + text.text, [[prefix], *text.properties]))
+        paragraph.children = source.children
+        nodes[index] = paragraph
 
 
-def _extract_media(element: Tag):
-    media = []
-    for img in element.find_all(["en-media", "img"]):
-        if img.name == "en-media":
-            media.append(parse_media(img.extract()))
-        else:
-            media.append(parse_img(img.extract()))
-    return media
+def _list_number(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _make_blank_node(is_ul):
@@ -130,9 +134,7 @@ def _parse_odd_item(element: PageElement):
     return NotionTextBlock(text_prop=extract_string(element))
 
 
-def _parse_list_item(list_item, is_ul):
-    li_text = extract_string(list_item)
-
+def _parse_list_item(list_item, is_ul, li_text):
     if is_ul:
         # Check if this is a todo item based on style attribute
         style = list_item.get("style", "")
@@ -141,7 +143,7 @@ def _parse_list_item(list_item, is_ul):
             return NotionTodoBlock(text_prop=li_text, checked=is_checked)
         
         # Legacy format: check for en-todo tag
-        todo = list_item.find("en-todo")
+        todo = list_item.find(lambda tag: tag.name == "en-todo" and tag.find_parent("li") is list_item)
         if todo:
             is_checked = todo.get("checked") == "true"
             return NotionTodoBlock(text_prop=li_text, checked=is_checked)

@@ -1,5 +1,4 @@
 import hashlib
-import logging
 import mimetypes
 import re
 
@@ -8,6 +7,7 @@ from w3lib.url import parse_data_uri
 
 from enex2notion.enex_types import EvernoteResource
 from enex2notion.notion_blocks.embeddable import NotionImageEmbedBlock
+from enex2notion.notion_blocks.text import NotionTextBlock, TextProp
 from enex2notion.notion_blocks.uploadable import (
     NotionAudioBlock,
     NotionFileBlock,
@@ -15,16 +15,18 @@ from enex2notion.notion_blocks.uploadable import (
     NotionPDFBlock,
     NotionVideoBlock,
 )
+from enex2notion.parse_warnings import MALFORMED_MEDIA, add_warning
 from enex2notion.utils_notion_filetypes import (
     NOTION_AUDIO_MIMES,
     NOTION_IMAGE_MIMES,
     NOTION_VIDEO_MIMES,
 )
 
-logger = logging.getLogger(__name__)
-
 
 def parse_media(element: Tag):
+    if not element.get("type") or not element.get("hash"):
+        return _malformed_media(element)
+
     type_map = {
         NOTION_IMAGE_MIMES: NotionImageBlock,
         NOTION_VIDEO_MIMES: NotionVideoBlock,
@@ -41,35 +43,54 @@ def parse_media(element: Tag):
 
 def parse_img(element: Tag):
     w, h = _parse_dimensions(element)
-    src = element.get("src", "")
+    src = element.get("src", "").strip()
+    if not src:
+        return _malformed_media(element)
 
     if not src.startswith("data:"):
-        return NotionImageEmbedBlock(
+        block = NotionImageEmbedBlock(
             width=w,
             height=h,
             url=src,
         )
+        return _with_alt_text(block, element)
 
     try:
         img_resource = _parse_img_resource(src)
     except ValueError:
-        logger.warning(f"Failed to parse image: '{src}'")
-        return None
+        return _malformed_media(element)
 
     # Make SVG small by default to avoid them spreading too much
     if "svg" in img_resource.mime and not any((w, h)):
         w, h = 50, 50
 
-    return NotionImageBlock(
+    block = NotionImageBlock(
         width=w,
         height=h,
         md5_hash=img_resource.md5,
         resource=img_resource,
     )
+    return _with_alt_text(block, element)
+
+
+def _with_alt_text(block, element: Tag):
+    alt_text = element.get("alt", "").strip()
+    if alt_text:
+        block.attrs["caption"] = alt_text
+    return block
+
+
+def _malformed_media(element: Tag):
+    add_warning(MALFORMED_MEDIA)
+    label = element.get("alt") or element.get("title")
+    text = f"[Image or attachment unavailable] {label}" if label else "[Image or attachment unavailable]"
+    return NotionTextBlock(text_prop=TextProp(text))
 
 
 def _parse_img_resource(bin_src: str):
     img_data = parse_data_uri(bin_src)
+    if not img_data.data:
+        raise ValueError("Empty inline image")
     img_md5 = hashlib.md5(img_data.data).hexdigest()
     img_ext = mimetypes.guess_extension(img_data.media_type) or ""
 

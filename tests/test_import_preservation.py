@@ -4,6 +4,7 @@ import pytest
 
 from enex2notion.enex_types import EvernoteNote
 from enex2notion.enex_uploader import _convert_note_blocks
+from enex2notion.link_resolver import MARKDOWN_LINK_PATTERN
 from enex2notion.note_parser.note import parse_note
 from enex2notion.notion_block_converter import _convert_quote, convert_block_to_api_format
 from enex2notion.notion_blocks.container import NotionCalloutBlock
@@ -86,7 +87,7 @@ def test_richlink_accepts_optional_semicolon(suffix):
 
     assert errors == []
     payload = _convert_note_blocks(blocks)
-    assert payload_text(payload) == "BeforeAfter"
+    assert payload_text(payload) == "BeforeSaved linkAfter"
     assert payload[1]["bookmark"]["url"] == "https://example.com"
 
 
@@ -310,8 +311,171 @@ def test_extracted_nested_list_leaves_no_whitespace_line():
     assert blocks[0].children[0].text_prop.text == "Child"
 
 
+def test_nested_list_and_image_stay_between_their_surrounding_text():
+    blocks, errors = parse_content(
+        '<ul><li>Lead <div><ol><li>Nested</li></ol> Tail</div>'
+        '<img src="https://example.com/image.png" alt="Diagram of the next step"> Last</li></ul>'
+    )
+
+    assert errors == []
+    item = _convert_note_blocks(blocks)[0]["bulleted_list_item"]
+    assert payload_text(item["rich_text"]) == "Lead "
+    assert [child["type"] for child in item["children"]] == [
+        "numbered_list_item", "paragraph", "image", "paragraph",
+    ]
+    assert [payload_text(child).strip() for child in item["children"]] == [
+        "Nested", "Tail", "Diagram of the next step", "Last",
+    ]
+
+
+def test_image_and_list_in_an_html_wrapper_keep_their_positions():
+    blocks, errors = parse_content(
+        '<section><p>Before</p><img src="https://example.com/image.png" alt="Caption">'
+        '<ol><li>First</li></ol><p>After</p></section>'
+    )
+
+    assert errors == []
+    payload = _convert_note_blocks(blocks)
+    assert [block["type"] for block in payload] == ["paragraph", "image", "numbered_list_item", "paragraph"]
+    assert [payload_text(block) for block in payload] == ["Before", "Caption", "First", "After"]
+
+
+def test_preserves_fractions_superscripts_and_subscripts():
+    blocks, errors = parse_content(
+        "<p>Use 2<sup><small>1</small></sup>/<sub>2</sub> oz and take B<sub>6.</sub></p>"
+        "<p>10<sup>2</sup> or x<sup>y+z</sup></p>"
+    )
+
+    assert errors == []
+    assert [payload_text(block) for block in _convert_note_blocks(blocks)] == [
+        "Use 2¹/₂ oz and take B₆.", "10² or x^(y+z)",
+    ]
+
+
 def test_whitespace_only_paragraph_is_not_a_visible_blank_line():
     blocks, errors = parse_content("<div>First</div><div> \n </div><div>Second</div>")
 
     assert errors == []
     assert [block.text_prop.text for block in blocks] == ["First", "Second"]
+
+
+def test_mixed_indentation_keeps_all_paragraphs_in_order():
+    blocks, errors = parse_content(
+        "<div>Heading</div>"
+        '<div style="padding-left:40px;">First</div>'
+        '<div style="margin-left:20px;">Second</div>'
+        "<div>After</div>"
+    )
+
+    assert errors == []
+    heading, after = [block["paragraph"] for block in _convert_note_blocks(blocks)]
+    assert payload_text(heading["rich_text"]) == "Heading"
+    assert [payload_text(child).strip() for child in heading["children"]] == ["First", "Second"]
+    assert payload_text(after) == "After"
+
+
+def test_wrapped_paragraphs_keep_line_breaks_and_inline_spaces():
+    blocks, errors = parse_content(
+        "<section><div><p><strong>One</strong> <em>two</em></p>"
+        "<p>Next paragraph.</p><h4>Subheading</h4></div></section>"
+    )
+
+    assert errors == []
+    assert payload_text(_convert_note_blocks(blocks)) == "One two\nNext paragraph.\nSubheading"
+
+
+def test_semantic_and_css_inline_formatting():
+    blocks, errors = parse_content(
+        '<p><strong>Bold</strong> <em>Italic</em> '
+        '<span style="font-weight: 700; text-decoration: underline line-through;">Styled</span></p>'
+    )
+
+    assert errors == []
+    runs = {
+        item["text"]["content"]: item["annotations"]
+        for item in _convert_note_blocks(blocks)[0]["paragraph"]["rich_text"]
+    }
+    assert runs["Bold"]["bold"]
+    assert runs["Italic"]["italic"]
+    assert all(runs["Styled"][annotation] for annotation in ("bold", "underline", "strikethrough"))
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("container", ["<pre>{}</pre>", '<div style="white-space: pre-wrap">{}</div>'])
+def test_condensing_keeps_preformatted_whitespace(container, sparse):
+    text = "    first\n  second\n"
+    blocks, errors = parse_content(
+        "<div>Before</div>" + container.format(text) + "<div>After</div>",
+        rules=Rules(False, not sparse, sparse, None),
+    )
+
+    assert errors == []
+    assert [payload_text(block) for block in _convert_note_blocks(blocks)] == ["Before", text, "After"]
+
+
+def test_condensing_preserves_preformatted_wrapper_with_nested_lines():
+    blocks, errors = parse_content(
+        '<div style="white-space: pre-wrap"><div>    First</div><div>  Second</div></div>',
+        rules=Rules(False, True, False, None),
+    )
+
+    assert errors == []
+    assert payload_text(_convert_note_blocks(blocks)) == "    First\n  Second"
+
+
+def test_table_spans_preserve_column_alignment_and_row_groups():
+    blocks, errors = parse_content(
+        '<table><thead><tr><th colspan="2">Head</th><th>Third</th></tr></thead>'
+        '<tbody><tr><td rowspan="0">A</td><td>B</td><td>C</td></tr>'
+        '<tr><td colspan="2">D</td></tr></tbody>'
+        '<tbody><tr><td>E</td><td>F</td><td>G</td></tr></tbody></table>'
+    )
+
+    assert errors == []
+    table = _convert_note_blocks(blocks)[0]["table"]
+    assert table["table_width"] == 3
+    assert [
+        [payload_text(cell) for cell in row["table_row"]["cells"]] for row in table["children"]
+    ] == [["Head", "", "Third"], ["A", "B", "C"], ["", "D", ""], ["E", "F", "G"]]
+
+
+def test_ordered_list_preserves_start_and_sequential_values():
+    blocks, errors = parse_content('<ol start="5"><li>First</li><li value="6">Second</li></ol>')
+
+    assert errors == []
+    first, second = [block["numbered_list_item"] for block in _convert_note_blocks(blocks)]
+    assert first["list_start_index"] == 5
+    assert "list_start_index" not in second
+
+
+@pytest.mark.parametrize(("attributes", "first", "second"), [('start="5"', 5, 9), ("reversed", 2, 1)])
+def test_irregular_ordered_list_keeps_visible_numbers_and_children(attributes, first, second):
+    blocks, errors = parse_content(
+        f'<ol {attributes}><li>First<ul><li>Nested</li></ul></li><li value="{second}">Second</li></ol>'
+    )
+
+    assert errors == []
+    first_item, second_item = [block["paragraph"] for block in _convert_note_blocks(blocks)]
+    assert payload_text(first_item["rich_text"]) == f"{first}. First"
+    assert payload_text(first_item["children"]) == "Nested"
+    assert payload_text(second_item["rich_text"]) == f"{second}. Second"
+
+
+@pytest.mark.parametrize("container", ["<div>{}</div>", "<table><tr><td>{}</td></tr></table>"])
+@pytest.mark.parametrize("label_length", [2000, 2001])
+def test_long_evernote_link_keeps_all_text_and_one_resolvable_reference(container, label_length):
+    url = "evernote:///view/123/s1/00000000-0000-4000-8000-000000000000/"
+    label = "A" * label_length
+    blocks, errors = parse_content(container.format(f'<a href="{url}">{label}</a>'))
+
+    assert errors == []
+    payload = _convert_note_blocks(blocks)
+    assert_text_limits(payload)
+    assert payload_text(payload) == f"{label} [Evernote link]({url})"
+    block = payload[0]
+    if block["type"] == "table":
+        runs = block["table"]["children"][0]["table_row"]["cells"][0]
+    else:
+        runs = block["paragraph"]["rich_text"]
+    matches = [MARKDOWN_LINK_PATTERN.search(item["text"]["content"]) for item in runs]
+    assert [match["url"] for match in matches if match] == [url]

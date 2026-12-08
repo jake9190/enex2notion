@@ -11,7 +11,6 @@ from enex2notion.note_parser.webclip_stages_cleanup import (
 )
 from enex2notion.note_parser.webclip_stages_convert import (
     convert_inline_modifiers,
-    convert_newlines,
     convert_paragraphs,
     convert_subheaders,
     convert_textless_links,
@@ -68,7 +67,6 @@ def parse_webclip(note_dom: Tag):
         convert_subheaders,
         convert_inline_modifiers,
         convert_textless_links,
-        convert_newlines,
         # Flattening
         flatten_root,
         # Cleanup

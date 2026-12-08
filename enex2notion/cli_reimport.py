@@ -22,7 +22,7 @@ from enex2notion.note_parser.note import parse_note
 from enex2notion.notion_api_wrapper import note_to_database_properties, validate_page_properties
 from enex2notion.notion_block_converter import INVALID_SOURCE_URL_WARNING, MAX_NOTION_URL_LENGTH, is_link_warning
 from enex2notion.notion_blocks.uploadable import NotionUploadableBlock
-from enex2notion.parse_warnings import clear_warnings, get_warnings
+from enex2notion.parse_warnings import RECOVERABLE_PARSE_WARNINGS, clear_warnings, get_warnings
 from enex2notion.reimport_attachments import FILE_TYPES, match_unchanged_blocks, walk_payload
 from enex2notion.utils_static import Rules
 
@@ -103,6 +103,8 @@ def canonical(value):
             ]
         cleaned = canonical(item)
         if cleaned in (None, [], {}) or (key == "color" and cleaned == "default"):
+            continue
+        if (key == "list_start_index" and cleaned == 1) or (key == "list_format" and cleaned == "numbers"):
             continue
         if key in {"bold", "italic", "strikethrough", "underline", "code", "is_toggleable"} and cleaned is False:
             continue
@@ -356,23 +358,24 @@ class Reimporter:
         if self.rules.tag and self.rules.tag not in note.tags:
             note.tags.append(self.rules.tag)
         blocks, errors = parse_note(note, self.rules)
-        if errors or not blocks:
+        if not blocks or any(error not in RECOVERABLE_PARSE_WARNINGS for error in errors):
             return {"action": "skip", "reason": "ENEX conversion is empty or has errors: " + "; ".join(errors)}
         clear_warnings()
         proposed = preview_blocks(blocks)
-        link_failures = list(dict.fromkeys(warning for warning in get_warnings() if is_link_warning(warning)))
+        conversion_warnings = [warning for warning in get_warnings() if is_link_warning(warning)]
+        failures = list(dict.fromkeys([*errors, *conversion_warnings]))
         clear_warnings()
         if not proposed:
             return {"action": "skip", "reason": "ENEX conversion produced no uploadable blocks"}
         properties = proposed_properties(note, schema)
         if note.url and len(note.url) > MAX_NOTION_URL_LENGTH and "URL" in properties:
             properties.pop("URL")
-            link_failures.append(INVALID_SOURCE_URL_WARNING)
+            failures.append(INVALID_SOURCE_URL_WARNING)
         try:
             validate_page_properties(properties)
         except ValueError as error:
             return {"action": "skip", "reason": str(error)}
-        if link_failures and "Partial Import" in properties:
+        if failures and "Partial Import" in properties:
             properties["Partial Import"] = {"checkbox": True}
         original_payload = old_payload(snapshot["blocks"])
         retained = match_unchanged_blocks(
@@ -399,7 +402,7 @@ class Reimporter:
             "id_editor_fallback": id_editor_fallback,
             "snapshot": snapshot, "blocks": blocks, "properties": property_changes,
             "retained": retained, "proposed": proposed,
-            "failures": link_failures,
+            "failures": failures,
             "before": before, "after": after, "note": note, "notebook_id": notebook_id,
         }
 

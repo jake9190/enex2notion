@@ -17,7 +17,7 @@ class LineCondenser(object):
 
     def add_block(self, b):
         is_empty = _is_empty_paragraph(b)
-        if is_empty or not isinstance(b, NotionTextBlock):
+        if is_empty or not _is_condensable_paragraph(b):
             self._start_new_solid_block()
 
             if not is_empty or b.children or self.is_sparse:
@@ -60,7 +60,7 @@ def _strip_paragraphs(blocks: list[NotionBaseBlock]):
     result_blocks = []
 
     for b in blocks:
-        if isinstance(b, NotionTextBlock):
+        if _is_condensable_paragraph(b):
             b.text_prop = b.text_prop.strip()
 
         result_blocks.append(b)
@@ -88,9 +88,11 @@ def _join_empty_paragraphs(blocks: list[NotionBaseBlock]):
 
 
 def _is_empty_paragraph(block: NotionBaseBlock):
-    if isinstance(block, NotionTextBlock):
-        return block.text_prop.text.strip() == ""
-    return False
+    return _is_condensable_paragraph(block) and not block.text_prop.text.strip()
+
+
+def _is_condensable_paragraph(block: NotionBaseBlock):
+    return isinstance(block, NotionTextBlock) and not block.attrs.get("preserve_whitespace")
 
 
 def _concat_text_props(text_prop1: TextProp, text_prop2: TextProp) -> TextProp:

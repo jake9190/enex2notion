@@ -349,7 +349,7 @@ def resolve_links_command(wrapper: NotionAPIWrapper, root_id: str, args):
     
     # Import helper functions at module level for streaming
     import os
-    from enex2notion.link_resolver import _convert_text_with_all_links, _split_all_oversized_elements, normalize_page_blocks
+    from enex2notion.link_resolver import _convert_text_with_all_links, _split_all_oversized_elements
 
     def _read_json_array(path: Path) -> list[dict]:
         try:
@@ -432,9 +432,7 @@ def resolve_links_command(wrapper: NotionAPIWrapper, root_id: str, args):
         }
         
         try:
-            # Normalize oversized blocks before scanning
-            normalize_page_blocks(wrapper, page_id)
-            # Get blocks and scan
+            # Read the original blocks; only write replacements for detected links.
             blocks = wrapper.get_blocks(page_id)
             
             # Find evernote links
@@ -536,8 +534,7 @@ def resolve_links_command(wrapper: NotionAPIWrapper, root_id: str, args):
                                 updated_cell_rich_text = _split_all_oversized_elements(updated_cell_rich_text)
                                 
                                 if len(updated_cell_rich_text) > 100:
-                                    logger.warning(f"Table cell rich text too large: {len(updated_cell_rich_text)} elements")
-                                    continue
+                                    raise ValueError(f"Table cell rich text too large: {len(updated_cell_rich_text)} elements")
                                 
                                 # Update the entire cells array
                                 updated_cells = cells.copy()

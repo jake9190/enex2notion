@@ -20,10 +20,6 @@ RICH_TEXT_BLOCK_TYPES = {
     "quote", "callout", "toggle",
 }
 
-# Safety thresholds for pre-normalization
-SAFE_CHAR_PER_BLOCK = 1800
-SAFE_ELEMS_PER_BLOCK = 80
-
 # Pass 1: Regex for markdown [text](evernote://...)
 # Use search() not match(), and DOTALL to handle newlines
 MARKDOWN_LINK_PATTERN = re.compile(
@@ -118,158 +114,6 @@ def count_total_evernote_markdown_links(blocks: list[dict[str, Any]]) -> int:
             total += count_total_evernote_markdown_links(block["_children"])
     
     return total
-
-
-def _tokenize_rich_text_items(rich_text_array: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Tokenize a rich_text array into indivisible units preserving annotations.
-    Tokens:
-      - {type: "text", content: str, annotations: {...}, is_link: bool}
-      - {type: "other", item: original_non_text_item}
-    We mark markdown link substrings inside text items as is_link=True to avoid splitting.
-    """
-    tokens: list[dict[str, Any]] = []
-    md = re.compile(r"\[([^\]]*)\]\((evernote[a-zA-Z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*)\)")
-    for item in rich_text_array:
-        if item.get("type") != "text":
-            tokens.append({"type": "other", "item": item})
-            continue
-        annotations = item.get("annotations", {})
-        text = item.get("text", {}).get("content", "")
-        pos = 0
-        for m in md.finditer(text):
-            if m.start() > pos:
-                tokens.append({"type": "text", "content": text[pos:m.start()], "annotations": annotations, "is_link": False})
-            tokens.append({"type": "text", "content": text[m.start():m.end()], "annotations": annotations, "is_link": True})
-            pos = m.end()
-        if pos < len(text):
-            tokens.append({"type": "text", "content": text[pos:], "annotations": annotations, "is_link": False})
-    return tokens
-
-
-def _pack_tokens_into_chunks(tokens: list[dict[str, Any]], char_limit: int = SAFE_CHAR_PER_BLOCK, elem_limit: int = SAFE_ELEMS_PER_BLOCK) -> list[list[dict[str, Any]]]:
-    """Greedily pack tokens into chunks under limits; never split link tokens."""
-    chunks: list[list[dict[str, Any]]] = []
-    cur: list[dict[str, Any]] = []
-    cur_chars = 0
-    cur_elems = 0
-    for tok in tokens:
-        # element contribution
-        elem_inc = 1 if tok["type"] == "other" or tok["type"] == "text" else 1
-        text_len = len(tok.get("content", "")) if tok["type"] == "text" else 0
-        would_split = tok.get("is_link", False) and text_len > char_limit
-        if would_split:
-            # extremely long single link; just place it alone in its own chunk
-            if cur:
-                chunks.append(cur)
-                cur, cur_chars, cur_elems = [], 0, 0
-            chunks.append([tok])
-            continue
-        # can we add to current?
-        if cur and (cur_chars + text_len > char_limit or cur_elems + elem_inc > elem_limit):
-            chunks.append(cur)
-            cur, cur_chars, cur_elems = [], 0, 0
-        cur.append(tok)
-        cur_chars += text_len
-        cur_elems += elem_inc
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
-def _build_rich_text_from_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build a rich_text array from packed tokens, consolidating adjacent text with same annotations and <=2000 chars."""
-    elems: list[dict[str, Any]] = []
-    def append_text(content: str, annotations: dict):
-        if elems and elems[-1].get("type") == "text" and elems[-1].get("annotations") == annotations:
-            prev = elems[-1]["text"]["content"]
-            if len(prev) + len(content) <= MAX_RICH_TEXT_LENGTH:
-                elems[-1]["text"]["content"] = prev + content
-                return
-        elems.append(_make_text(content, annotations))
-    for tok in tokens:
-        if tok["type"] == "other":
-            elems.append(tok["item"])  # passthrough mentions etc.
-        else:
-            append_text(tok["content"], tok.get("annotations", {}))
-    return elems
-
-
-def needs_normalization(block: dict[str, Any]) -> bool:
-    bt = block.get("type")
-    if not bt or bt not in RICH_TEXT_BLOCK_TYPES:
-        return False
-    rt = block.get(bt, {}).get("rich_text", [])
-    if not rt:
-        return False
-    # Any individual text element over limit?
-    for it in rt:
-        if it.get("type") == "text":
-            content = it.get("text", {}).get("content", "")
-            if len(content) > MAX_RICH_TEXT_LENGTH:
-                return True
-    # Estimate array size after mention conversion: <= ~100
-    if len(rt) > SAFE_ELEMS_PER_BLOCK:
-        return True
-    # Estimate char length
-    total_chars = sum(len(it.get("text", {}).get("content", "")) for it in rt if it.get("type") == "text")
-    return total_chars > SAFE_CHAR_PER_BLOCK
-
-
-def normalize_block_to_safe_chunks(wrapper, block: dict[str, Any]):
-    """Replace an oversized rich_text block with multiple safe-sized blocks of same type.
-    Order: update original block with first chunk; append remaining chunks to the parent; if append fails, keep original only.
-    Note: Appended chunks are added at the end of parent children due to Notion API constraints.
-    """
-    bt = block.get("type")
-    parent = block.get("parent", {})
-    parent_id = parent.get("page_id") or parent.get("block_id")
-    if not parent_id:
-        return
-    rt = block.get(bt, {}).get("rich_text", [])
-    tokens = _tokenize_rich_text_items(rt)
-    chunks = _pack_tokens_into_chunks(tokens)
-    if not chunks or (len(chunks) == 1 and not needs_normalization(block)):
-        return
-    # Build first chunk into original block
-    first_rt = _build_rich_text_from_tokens(chunks[0])
-    first_rt = _split_all_oversized_elements(first_rt)
-    try:
-        wrapper.update_block(block["id"], {bt: {"rich_text": first_rt}})
-    except Exception:
-        return
-    # Append remaining chunks as new sibling blocks (at end)
-    if len(chunks) > 1:
-        new_children = []
-        for ch in chunks[1:]:
-            ch_rt = _build_rich_text_from_tokens(ch)
-            ch_rt = _split_all_oversized_elements(ch_rt)
-            new_children.append({
-                "object": "block",
-                "type": bt,
-                bt: {"rich_text": ch_rt},
-            })
-        try:
-            wrapper.append_blocks(parent_id, new_children)
-        except Exception:
-            pass
-
-
-def normalize_page_blocks(wrapper, page_id: str):
-    """Pass 0: ensure all rich_text blocks under page are within safe thresholds."""
-    try:
-        blocks = wrapper.get_blocks(page_id)
-        # BFS through hierarchy; normalize eligible blocks only
-        queue = list(blocks)
-        while queue:
-            blk = queue.pop(0)
-            if needs_normalization(blk):
-                normalize_block_to_safe_chunks(wrapper, blk)
-            # traverse children if present
-            if blk.get("has_children"):
-                for ch in blk.get("_children", []) or []:
-                    queue.append(ch)
-    except Exception as e:
-        logger.warning(f"Normalization failed for page {page_id}: {e}")
 
 
 def find_evernote_links_in_page(
@@ -621,11 +465,8 @@ def _convert_text_with_all_links(
         link_lookup: Dict mapping link_text (case-insensitive) -> target_page_id or None
     
     Returns:
-        - List of rich_text elements if links are inline
-        - String "SPLIT_TO_BLOCKS" if consecutive links detected (caller should split)
+        Replacement rich_text elements for the original block.
     """
-# We currently keep consecutive links inline; splitting to separate blocks is handled by pre-normalization (Pass 0)
-    # _has_consecutive_links(content) can be used to branch in the future
     
     markdown_pattern = r'\[([^\]]*)\]\((evernote[a-zA-Z0-9\-._~:/?#\[\]@!$&\'()*+,;=%]*)\)'
     match = re.search(markdown_pattern, content)
@@ -639,7 +480,6 @@ def _convert_text_with_all_links(
     end_pos = match.end()
     prefix = content[:start_pos]
     link_text = match.group(1)
-    url = match.group(2)
     suffix = content[end_pos:]
     
     result = []
@@ -665,9 +505,8 @@ def _convert_text_with_all_links(
         result.append(_make_inline_link(link_text, target_page_id, annotations))
     else:
         # Unresolved: add marker
-        original_md = f"[{link_text}]({url})"
-        unresolved_text = f"🛑 unresolved: {original_md}"
-        result.extend(_split_text_if_needed(unresolved_text, annotations))
+        result.append(_make_text("🛑 unresolved: ", annotations))
+        result.extend(_split_text_if_needed(match.group(0), annotations))
     
     # Recursively process suffix (may contain more links)
     if suffix:
@@ -740,69 +579,24 @@ def _convert_href_link(note_name: str, target_page_id: str | None, annotations: 
 
 
 def _split_all_oversized_elements(rich_text_array: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Split any oversized text elements in the rich_text array.
-    
-    This ensures the entire array complies with Notion's 2000 char limit per element.
-    Preserves non-text types like mentions.
-    """
+    """Keep each text run within Notion's limit, preserving annotations and links."""
     result = []
     for item in rich_text_array:
-        # Preserve mentions and other non-text types as-is
-        if item.get("type") != "text":
+        text = item.get("text", {})
+        content = text.get("content", "")
+        if item.get("type") != "text" or len(content) <= MAX_RICH_TEXT_LENGTH:
             result.append(item)
             continue
-        
-        content = item.get("text", {}).get("content", "")
-        if len(content) <= MAX_RICH_TEXT_LENGTH:
-            result.append(item)
-        else:
-            # Split this oversized element
-            annotations = item.get("annotations", {})
-            link = item.get("text", {}).get("link")
-            if link:
-                # Can't split a link - just truncate with warning
-                logger.warning(f"Link text exceeds {MAX_RICH_TEXT_LENGTH} chars, truncating: {content[:50]}...")
-                result.append(item)
-            else:
-                # Split plain text
-                split_elements = _split_text_if_needed(content, annotations)
-                result.extend(split_elements)
-    
+        for start in range(0, len(content), MAX_RICH_TEXT_LENGTH):
+            result.append({
+                **item,
+                "text": {**text, "content": content[start:start + MAX_RICH_TEXT_LENGTH]},
+            })
     return result
 
 
 def _split_text_if_needed(content: str, annotations: dict | None = None) -> list[dict[str, Any]]:
-    """Split text into multiple rich_text elements if it exceeds Notion's limit.
-    
-    Notion has a 2000 character limit per rich_text element. We split on word
-    boundaries to avoid breaking words.
-    """
-    if len(content) <= MAX_RICH_TEXT_LENGTH:
-        return [_make_text(content, annotations)]
-    
-    # Split into chunks at word boundaries
-    chunks = []
-    current_chunk = ""
-    
-    words = content.split(" ")
-    for word in words:
-        # Check if adding this word would exceed limit
-        test_chunk = current_chunk + (" " if current_chunk else "") + word
-        if len(test_chunk) > MAX_RICH_TEXT_LENGTH:
-            if current_chunk:
-                chunks.append(current_chunk)
-                current_chunk = word
-            else:
-                # Single word exceeds limit - force split
-                chunks.append(word[:MAX_RICH_TEXT_LENGTH])
-                current_chunk = word[MAX_RICH_TEXT_LENGTH:]
-        else:
-            current_chunk = test_chunk
-    
-    if current_chunk:
-        chunks.append(current_chunk)
-    
-    return [_make_text(chunk, annotations) for chunk in chunks]
+    return _split_all_oversized_elements([_make_text(content, annotations)])
 
 
 def _make_text(content: str, annotations: dict | None = None) -> dict[str, Any]:

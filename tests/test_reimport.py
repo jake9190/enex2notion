@@ -159,6 +159,25 @@ def test_unchanged_content_is_not_replaced(importer):
     assert make_plan(importer)["action"] == "unchanged"
 
 
+@pytest.mark.parametrize(("fragment", "message", "visible_text"), [
+    ('<div style="--en-richlink:true;">Saved card label</div>', "Rich link missing URL", "Saved card label"),
+    ('<ul><li>List label<img src="data:image/png" alt="Saved alt"></li></ul>', "Malformed media", "Saved alt"),
+    ('<en-media hash="123"/>', "Malformed media", "Image or attachment unavailable"),
+])
+def test_reimport_recovers_from_an_individual_malformed_element(importer, fragment, message, visible_text):
+    note = make_note(content=f"<div>Before</div>{fragment}<div>After</div>")
+    snapshot = importer.remote.snapshot.return_value
+    schema = {"title": {"type": "title"}, "Partial Import": {"type": "checkbox"}}
+
+    plan = importer.plan(note, "notebook", [snapshot["page"]], schema)
+
+    assert plan["action"] == "replace"
+    assert any(message in failure for failure in plan["failures"])
+    assert plan["properties"] == {"Partial Import": {"checkbox": True}}
+    rendered = json.dumps(plan["proposed"])
+    assert all(text in rendered for text in ("Before", visible_text, "After"))
+
+
 def test_preview_has_no_writes(importer, tmp_path):
     importer.args.whatif = 2
     plan = make_plan(importer)
@@ -176,6 +195,16 @@ def test_canonical_attachment_reference_keeps_identity():
     assert canonical({"file_upload": {"id": "ENEX:hash:file.png"}}) == {
         "file_upload": {"id": "ENEX:hash:file.png"},
     }
+
+
+def test_numbered_list_defaults_compare_equal_without_hiding_custom_numbering():
+    base = {"type": "numbered_list_item", "numbered_list_item": {"color": "default"}}
+    assert canonical(base) == canonical({
+        **base, "numbered_list_item": {"list_start_index": 1, "list_format": "numbers"},
+    })
+    assert canonical(base) != canonical({
+        **base, "numbered_list_item": {"list_start_index": 5},
+    })
 
 
 @pytest.mark.parametrize("heading_type", ["heading_1", "heading_2", "heading_3"])
@@ -409,14 +438,18 @@ def test_upload_failure_leaves_original_blocks_and_no_baseline(importer, mocker,
     assert "unresolved recovery" in make_plan(importer)["reason"]
 
 
-def test_invalid_image_url_completes_reimport_with_recorded_failure(importer, mocker, tmp_path):
+@pytest.mark.parametrize("caption", ["", "Image description"])
+def test_invalid_image_url_completes_reimport_with_recorded_failure(importer, mocker, tmp_path, caption):
     original = make_snapshot()
     original["page"]["properties"]["Partial Import"] = {"type": "checkbox", "checkbox": False}
     schema = {"title": {"type": "title"}, "Partial Import": {"type": "checkbox"}}
     importer.remote.snapshot.return_value = original
+    image = NotionImageEmbedBlock(url="https://example.com/bad.png")
+    if caption:
+        image.attrs["caption"] = caption
     mocker.patch("enex2notion.cli_reimport.parse_note", return_value=([
         NotionTextBlock(text_prop=TextProp("Original")),
-        NotionImageEmbedBlock(url="https://example.com/bad.png"),
+        image,
         NotionTextBlock(text_prop=TextProp("After images")),
     ], []))
     note = make_note()
@@ -443,8 +476,11 @@ def test_invalid_image_url_completes_reimport_with_recorded_failure(importer, mo
     importer.execute(plan)
 
     assert anchors == ["old", "new-1"]
-    assert [block["paragraph"]["rich_text"][0]["text"]["content"] for block in staged["blocks"]] == [
-        "Original", INVALID_IMAGE_URL_WARNING, "After images",
+    assert [
+        "".join(run["text"]["content"] for run in block["paragraph"]["rich_text"])
+        for block in staged["blocks"]
+    ] == [
+        "Original", INVALID_IMAGE_URL_WARNING + (f"\n{caption}" if caption else ""), "After images",
     ]
     importer.remote.update_properties.assert_called_once_with("page", {"Partial Import": {"checkbox": True}})
     importer.remote.archive.assert_not_called()

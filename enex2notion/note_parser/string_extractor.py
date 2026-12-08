@@ -10,6 +10,10 @@ from enex2notion.note_parser.string_extractor_properties import (
 from enex2notion.note_parser.string_extractor_split_tag import split_tag
 from enex2notion.notion_blocks.text import TextProp
 
+SCRIPT_CHARACTERS = {
+    "sup": str.maketrans("0123456789+-−=()in", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁱⁿ"),
+    "sub": str.maketrans("0123456789+-−=()aehijklmnoprstuvx", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"),
+}
 
 def extract_string(tag: Tag) -> TextProp:
     """Convert a block content into a string with properties
@@ -19,12 +23,12 @@ def extract_string(tag: Tag) -> TextProp:
          [["some text "], ["bold ", ["b"]], ["bold and italic", ["b", "i"]]]
     """
 
-    preserve_whitespace = _preserves_whitespace(tag)
+    preserve_whitespace = preserves_whitespace(tag)
     div_lines = split_tag(copy.copy(tag))
 
     string_blocks = _extract_blocks(div_lines, preserve_whitespace)
 
-    result_properties, result_string = _format_blocks(string_blocks)
+    result_properties, result_string = _format_blocks(string_blocks, preserve_whitespace)
 
     return TextProp(result_string, result_properties)
 
@@ -47,8 +51,10 @@ def _extract_blocks(div_lines, preserve_whitespace=False):
         for string in div.strings:
             parent_stack = _parents_upto(string, div)
             string_properties = resolve_string_properties(parent_stack)
+            script = next((tag.name for tag in parent_stack if tag.name in SCRIPT_CHARACTERS), None)
 
-            _add_string_block(string_blocks, string, string_properties)
+            text = _format_script(str(string), script) if script else string
+            _add_string_block(string_blocks, text, string_properties)
 
         # Add linebreak after each "line"
         # to render embedded lists in tables
@@ -58,7 +64,23 @@ def _extract_blocks(div_lines, preserve_whitespace=False):
     return string_blocks
 
 
-def _preserves_whitespace(element):
+def _format_script(text: str, script: str) -> str:
+    edges = " \t\r\n.,;:!?"
+    start = len(text) - len(text.lstrip(edges))
+    end = len(text.rstrip(edges))
+    if start >= end:
+        return text
+    body = text[start:end]
+    characters = SCRIPT_CHARACTERS[script]
+    if all(character.isspace() or ord(character) in characters for character in body):
+        body = body.translate(characters)
+    else:
+        marker = "^" if script == "sup" else "_"
+        body = f"{marker}({body})"
+    return text[:start] + body + text[end:]
+
+
+def preserves_whitespace(element):
     tags = [element, *element.parents]
     for tag in tags:
         if not isinstance(tag, Tag):
@@ -74,7 +96,7 @@ def _preserves_whitespace(element):
 
 def _normalize_html_whitespace(element):
     for string in list(element.strings):
-        if not _preserves_whitespace(string):
+        if not preserves_whitespace(string):
             string.replace_with(re.sub(r"[ \t]*[\r\n\f\t]+[ \t\r\n\f]*", " ", str(string)))
 
     leaves = [
@@ -83,7 +105,7 @@ def _normalize_html_whitespace(element):
         or (isinstance(child, Tag) and not child.contents)
     ]
     if leaves and isinstance(leaves[-1], Tag) and leaves[-1].name == "br":
-        if not _preserves_whitespace(leaves[-1]):
+        if not preserves_whitespace(leaves[-1]):
             leaves[-1].extract()
 
 
@@ -108,7 +130,7 @@ def _add_string_block(string_blocks, string, string_properties):
         string_blocks.append({"string": str(string), "properties": string_properties})
 
 
-def _format_blocks(string_blocks):
+def _format_blocks(string_blocks, preserve_whitespace):
     """Notion properties format:
 
     plain text: ["some text"]
@@ -128,7 +150,7 @@ def _format_blocks(string_blocks):
             result_properties.append([block["string"]])
     result_string = "".join(b["string"] for b in string_blocks)
 
-    if not result_string.strip():
+    if not preserve_whitespace and not result_string.strip():
         return [], ""
 
     return result_properties, result_string

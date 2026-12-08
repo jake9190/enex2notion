@@ -11,10 +11,11 @@ from enex2notion.parse_warnings import add_warning
 logger = logging.getLogger(__name__)
 MAX_NOTION_URL_LENGTH = 2000
 INVALID_SOURCE_URL_WARNING = "Invalid source URL: exceeds Notion's 2,000-character limit."
+OVERLONG_EVERNOTE_LINK_WARNING = "Evernote link URL was too long to keep a resolvable reference; preserved the URL as text."
 
 
 def is_link_warning(message):
-    return message == INVALID_SOURCE_URL_WARNING or message.startswith((
+    return message in {INVALID_SOURCE_URL_WARNING, OVERLONG_EVERNOTE_LINK_WARNING} or message.startswith((
         "Invalid URL marked with broken-link icon:", "Invalid bookmark URL:",
     ))
 
@@ -282,7 +283,10 @@ def _convert_heading(notion_block, level: int) -> dict[str, Any] | list[dict[str
 
 def _convert_list_item(notion_block, list_type: str) -> dict[str, Any]:
     """Convert list item block."""
-    return _convert_rich_text_block(notion_block, list_type, color="default")
+    attributes = {"color": "default"}
+    if "list_start_index" in notion_block.attrs:
+        attributes["list_start_index"] = notion_block.attrs["list_start_index"]
+    return _convert_rich_text_block(notion_block, list_type, **attributes)
 
 
 def _convert_todo(notion_block) -> dict[str, Any]:
@@ -324,12 +328,7 @@ def _convert_bookmark(notion_block) -> dict[str, Any] | list[dict[str, Any]]:
         add_warning(f"Invalid bookmark URL: {url[:80]}")
         return _convert_text_block(NotionTextBlock(text_prop=TextProp(f"⚠️ [Invalid link: {url}]")))
     
-    return {
-        "type": "bookmark",
-        "bookmark": {
-            "url": url
-        }
-    }
+    return _with_caption({"type": "bookmark", "bookmark": {"url": url}}, notion_block)
 
 
 def _convert_code(notion_block) -> dict[str, Any] | list[dict[str, Any]]:
@@ -351,7 +350,7 @@ def _convert_callout(notion_block) -> dict[str, Any]:
     )
 
 
-def _convert_image(notion_block) -> dict[str, Any]:
+def _convert_image(notion_block) -> dict[str, Any] | list[dict[str, Any]] | None:
     """Convert image block.
     
     Uses file_upload type with the uploaded file ID.
@@ -371,7 +370,7 @@ def _convert_image(notion_block) -> dict[str, Any]:
         logger.warning("Image block has no file_upload_id - skipping")
         return None
     
-    return {
+    return _with_caption({
         "type": "image",
         "image": {
             "type": "file_upload",
@@ -379,10 +378,10 @@ def _convert_image(notion_block) -> dict[str, Any]:
                 "id": file_upload_id
             }
         }
-    }
+    }, notion_block)
 
 
-def _convert_image_embed(notion_block) -> dict[str, Any]:
+def _convert_image_embed(notion_block) -> dict[str, Any] | list[dict[str, Any]]:
     """Convert external image embed block.
     
     Uses external type with the source URL.
@@ -422,7 +421,7 @@ def _convert_image_embed(notion_block) -> dict[str, Any]:
     
     logger.debug(f"Creating external image embed with URL: {source_url}")
     
-    return {
+    return _with_caption({
         "type": "image",
         "image": {
             "type": "external",
@@ -430,7 +429,22 @@ def _convert_image_embed(notion_block) -> dict[str, Any]:
                 "url": source_url
             }
         }
-    }
+    }, notion_block)
+
+
+def _with_caption(payload, notion_block):
+    caption = notion_block.attrs.get("caption")
+    if not caption:
+        return payload
+
+    rich_text, overflow = _convert_text_prop_with_overflow(TextProp(caption))
+    payload[payload["type"]]["caption"] = rich_text
+    if not overflow:
+        return payload
+    return [payload, *(
+        {"type": "paragraph", "paragraph": {"rich_text": chunk, "color": "default"}}
+        for chunk in overflow
+    )]
 
 
 def _convert_text_prop_with_overflow(text_prop) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
@@ -447,25 +461,7 @@ def _convert_text_prop_with_overflow(text_prop) -> tuple[list[dict[str, Any]], l
     if not text_prop or not hasattr(text_prop, "properties"):
         return [], []
     
-    # Properties format from notion-py:
-    # [[text]] or [[text, [["formatting"]]]]
-    # formatting can be: ["b"], ["i"], ["s"], ["c"], ["a", "url"], ["h", "color"]
-    
-    rich_text_items = []
-    
-    for prop in text_prop.properties:
-        if not prop or not prop[0]:
-            continue
-            
-        text_content = prop[0]
-        # Notion API limit: 2000 chars per rich_text object
-        if len(text_content) > 2000:
-            # Split long text into multiple rich_text objects
-            for i in range(0, len(text_content), 2000):
-                chunk = text_content[i:i+2000]
-                rich_text_items.append(_create_rich_text_object(chunk, prop[1:]))
-        else:
-            rich_text_items.append(_create_rich_text_object(text_content, prop[1:]))
+    rich_text_items = list(_rich_text_items(text_prop.properties))
     
     if not rich_text_items:
         return [{"type": "text", "text": {"content": ""}}], []
@@ -495,6 +491,29 @@ def _convert_text_prop(text_prop, max_items: int = 100) -> list[dict[str, Any]]:
     """
     main_text, _ = _convert_text_prop_with_overflow(text_prop)
     return main_text[:max_items] if main_text else [{"type": "text", "text": {"content": ""}}]
+
+
+def _rich_text_items(properties):
+    text_limit = 2000
+    for prop in properties:
+        if not prop or not prop[0]:
+            continue
+        label = prop[0]
+        item = _create_rich_text_object(label, prop[1:])
+        text = item["text"]
+        content = text["content"]
+        parts = [content]
+        if len(content) > text_limit and content.startswith(f"[{label}]("):
+            # The resolver needs a complete Evernote Markdown link in one item.
+            url = content[len(label) + 3:-1]
+            reference = f" [Evernote link]({url})"
+            if len(reference) > text_limit:
+                add_warning(OVERLONG_EVERNOTE_LINK_WARNING)
+                reference = f" ({url})"
+            parts = [label, reference]
+        for part in parts:
+            for start in range(0, len(part), text_limit):
+                yield {**item, "text": {**text, "content": part[start:start + text_limit]}}
 
 
 def _create_rich_text_object(text: str, formatting: list) -> dict[str, Any]:
@@ -920,21 +939,7 @@ def _convert_cell_properties(cell_properties: list) -> tuple[list[dict[str, Any]
     if not cell_properties:
         return [{"type": "text", "text": {"content": ""}}], []
     
-    rich_text_items = []
-    for prop in cell_properties:
-        if not prop or not prop[0]:
-            continue
-        
-        text_content = prop[0]
-        formatting = prop[1:] if len(prop) > 1 else []
-        
-        # Split long text into chunks
-        if len(text_content) > 2000:
-            for i in range(0, len(text_content), 2000):
-                chunk = text_content[i:i+2000]
-                rich_text_items.append(_create_rich_text_object(chunk, formatting))
-        else:
-            rich_text_items.append(_create_rich_text_object(text_content, formatting))
+    rich_text_items = list(_rich_text_items(cell_properties))
     
     if not rich_text_items:
         return [{"type": "text", "text": {"content": ""}}], []
