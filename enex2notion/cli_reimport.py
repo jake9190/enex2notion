@@ -166,6 +166,11 @@ def comparison_properties(properties):
         value = result.get(name, {})
         if isinstance(value.get("date"), dict):
             value["date"] = comparison_date(value["date"], minute_precision=True)
+    tags = result.get("Tags", {}).get("multi_select")
+    if isinstance(tags, list):
+        # Notion returns option IDs and colors that the ENEX tag names do not carry.
+        names = sorted({option["name"] for option in tags})
+        result["Tags"]["multi_select"] = [{"name": name} for name in names]
     return canonical(result)
 
 

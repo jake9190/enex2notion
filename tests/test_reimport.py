@@ -520,6 +520,48 @@ def test_database_properties_leave_custom_fields_alone(importer):
     assert set(plan["properties"]) == {"Name"}
 
 
+@pytest.mark.parametrize("content_changed", [False, True])
+def test_matching_tags_ignore_option_metadata_and_order(importer, content_changed):
+    note = make_note()
+    note.tags = ["Favorites", "Breakfast"]
+    snapshot = make_snapshot(text="Original" if content_changed else "Replacement")
+    options = [
+        {"name": "Breakfast", "id": "breakfast", "color": "red"},
+        {"name": "Favorites", "id": "favorites", "color": "green"},
+    ]
+    snapshot["page"]["properties"]["Tags"] = {"multi_select": options}
+    importer.remote.snapshot.return_value = snapshot
+    schema = {"title": {"type": "title"}, "Tags": {"type": "multi_select"}}
+
+    plan = importer.plan(note, "notebook", [snapshot["page"]], schema)
+
+    assert plan["action"] == ("replace" if content_changed else "unchanged")
+    assert plan["properties"] == {}
+    assert plan["before"]["properties"]["Tags"] == plan["after"]["properties"]["Tags"]
+    importer.display(note.title, plan)
+    diff_lines = [call.args[0] for call in importer.output.call_args_list if call.args[0].startswith(("+", "-"))]
+    assert all(not any(tag in line for tag in note.tags) for line in diff_lines)
+    assert options[0]["color"] == "red"
+
+
+@pytest.mark.parametrize("tags", [["Breakfast", "Dinner"], []])
+def test_changed_tag_membership_is_planned_for_update(importer, tags):
+    note = make_note()
+    note.tags = tags
+    snapshot = make_snapshot(text="Replacement")
+    snapshot["page"]["properties"]["Tags"] = {"multi_select": [
+        {"name": "Breakfast", "id": "breakfast", "color": "red"},
+        {"name": "Favorites", "id": "favorites", "color": "green"},
+    ]}
+    importer.remote.snapshot.return_value = snapshot
+    schema = {"title": {"type": "title"}, "Tags": {"type": "multi_select"}}
+
+    plan = importer.plan(note, "notebook", [snapshot["page"]], schema)
+
+    assert plan["action"] == "replace"
+    assert plan["properties"] == {"Tags": {"multi_select": [{"name": tag} for tag in tags]}}
+
+
 @pytest.mark.parametrize("tags,reason", [
     ([str(index) for index in range(101)], "100 multi-select options"),
     (["tag, with comma"], "containing a comma"),

@@ -277,6 +277,29 @@ def test_condensing_does_not_double_placeholder_breaks(sparse):
     assert [block.text_prop.text for block in blocks] == ["First\nSecond"]
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_condensing_preserves_indented_paragraphs_after_blank_lines(sparse):
+    blocks, errors = parse_content(
+        "<h1>Ingredients</h1>"
+        "<div><br/></div>"
+        '<div style="padding-left:40px;">¾ cup self-rising flour</div>'
+        "<div><br/></div>"
+        '<div style="padding-left:40px;">½ cup chickpea flour</div>'
+        "<h1>Instructions</h1><div>Mix the ingredients.</div>",
+        rules=Rules(False, not sparse, sparse, None),
+    )
+
+    assert errors == []
+    payload = _convert_note_blocks(blocks)
+    assert [payload_text(block) for block in payload] == [
+        "Ingredients", "¾ cup self-rising flour", "½ cup chickpea flour",
+        "Instructions", "Mix the ingredients.",
+    ]
+    for block in payload[1:3]:
+        assert payload_text(block["paragraph"]["rich_text"]) == ""
+        assert len(block["paragraph"]["children"]) == 1
+
+
 def test_extracted_nested_list_leaves_no_whitespace_line():
     blocks, errors = parse_content(
         "<ul><li>Parent<div>\n <ol><li>Child</li></ol>\n </div></li></ul>"

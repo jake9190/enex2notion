@@ -16,10 +16,11 @@ class LineCondenser(object):
         return self.result_blocks
 
     def add_block(self, b):
-        if _is_empty_paragraph(b) or not isinstance(b, NotionTextBlock):
+        is_empty = _is_empty_paragraph(b)
+        if is_empty or not isinstance(b, NotionTextBlock):
             self._start_new_solid_block()
 
-            if not _is_empty_paragraph(b) or self.is_sparse:
+            if not is_empty or b.children or self.is_sparse:
                 self.result_blocks.append(b)
 
         else:
@@ -72,7 +73,8 @@ def _join_empty_paragraphs(blocks: list[NotionBaseBlock]):
     gap_started = False
 
     for b in blocks:
-        if _is_empty_paragraph(b):
+        # Blank paragraphs can be parents of indented content.
+        if _is_empty_paragraph(b) and not b.children:
             gap_started = True
 
         else:
