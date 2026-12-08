@@ -439,17 +439,21 @@ def test_table_spans_preserve_column_alignment_and_row_groups():
     ] == [["Head", "", "Third"], ["A", "B", "C"], ["", "D", ""], ["E", "F", "G"]]
 
 
-def test_ordered_list_preserves_start_and_sequential_values():
-    blocks, errors = parse_content('<ol start="5"><li>First</li><li value="6">Second</li></ol>')
+def test_default_ordered_list_uses_native_blocks():
+    blocks, errors = parse_content('<ol start="1"><li>First</li><li value="2">Second</li></ol>')
 
     assert errors == []
     first, second = [block["numbered_list_item"] for block in _convert_note_blocks(blocks)]
-    assert first["list_start_index"] == 5
+    assert payload_text(first["rich_text"]) == "First"
+    assert payload_text(second["rich_text"]) == "Second"
+    assert "list_start_index" not in first
     assert "list_start_index" not in second
 
 
-@pytest.mark.parametrize(("attributes", "first", "second"), [('start="5"', 5, 9), ("reversed", 2, 1)])
-def test_irregular_ordered_list_keeps_visible_numbers_and_children(attributes, first, second):
+@pytest.mark.parametrize(("attributes", "first", "second"), [
+    ('start="2"', 2, 3), ('start="5"', 5, 9), ("reversed", 2, 1),
+])
+def test_custom_ordered_list_keeps_visible_numbers_and_children(attributes, first, second):
     blocks, errors = parse_content(
         f'<ol {attributes}><li>First<ul><li>Nested</li></ul></li><li value="{second}">Second</li></ol>'
     )

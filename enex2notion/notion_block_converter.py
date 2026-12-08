@@ -283,10 +283,7 @@ def _convert_heading(notion_block, level: int) -> dict[str, Any] | list[dict[str
 
 def _convert_list_item(notion_block, list_type: str) -> dict[str, Any]:
     """Convert list item block."""
-    attributes = {"color": "default"}
-    if "list_start_index" in notion_block.attrs:
-        attributes["list_start_index"] = notion_block.attrs["list_start_index"]
-    return _convert_rich_text_block(notion_block, list_type, **attributes)
+    return _convert_rich_text_block(notion_block, list_type, color="default")
 
 
 def _convert_todo(notion_block) -> dict[str, Any]:

@@ -92,13 +92,10 @@ def _apply_ordered_list_numbers(element, nodes, items):
         numbers.append(number)
         number += -1 if descending else 1
 
-    start = numbers[0]
-    if 1 <= start <= 2**31 - 1 and numbers == list(range(start, start + len(items))):
-        if start != 1:
-            nodes[items[0][0]].attrs["list_start_index"] = start
+    if numbers == list(range(1, len(items) + 1)):
         return
 
-    # Notion only accepts a starting number on the first item of a list.
+    # The append API does not accept list_start_index. Keep custom numbers in the text.
     for (index, _), number in zip(items, numbers):
         source = nodes[index]
         prefix = f"{number}. "
